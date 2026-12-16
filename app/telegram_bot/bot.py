@@ -1,567 +1,488 @@
 #!/usr/bin/env python3
+"""Telegram bot driving the cat printer through print_server.py (localhost:5000)."""
+import asyncio
+import base64
 import logging
-import os
+import re
 import subprocess
-from datetime import datetime
-import requests
-from telegram.ext import Updater, CommandHandler, MessageHandler, Filters
-import qrcode
-from qrcode.image.styledpil import StyledPilImage
-from qrcode.image.styles.moduledrawers import CircleModuleDrawer
-from qrcode.image.styles.colormasks import SquareGradiantColorMask
+import tempfile
 from configparser import ConfigParser
+from datetime import datetime
+from io import BytesIO
+from pathlib import Path
 
-# Load configuration from a file
-config = ConfigParser()
-config.read('../config/config.ini')
+import qrcode
+import requests
+from openai import OpenAI
+from qrcode.image.styledpil import StyledPilImage
+from qrcode.image.styles.colormasks import SquareGradiantColorMask
+from qrcode.image.styles.moduledrawers.pil import CircleModuleDrawer
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
-TOKEN = config.get('Telegram_api', 'TELEGRAM_BOT_TOKEN')
-HOME_PATH = config.get('Paths', 'HOME_PATH')
-OPENWEATHER_API_KEY = config.get('Openweather_api', 'OPENWEATHER_API_KEY')
+import paper_wallet
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+PRINTER_URL = "http://localhost:5000"
+USER_AGENT = "CatPrinter-bot/1.0"  # Nominatim refuses generic library user agents
+
+config = ConfigParser(interpolation=None)
+config.read(HERE.parent / "config" / "config.ini")
+
+
+def setting(section, key, default=""):
+    return config.get(section, key, fallback=default).strip()
+
+
+TOKEN = setting("Telegram_api", "TELEGRAM_BOT_TOKEN")
+ALLOWED_USER_IDS = [int(i) for i in re.split(r"[,\s]+", setting("Telegram_api", "ALLOWED_USER_IDS")) if i]
+OPENAI_API_KEY = setting("OpenAI_api", "OPENAI_API_KEY")
+OPENAI_CHAT_MODEL = setting("OpenAI_api", "OPENAI_CHAT_MODEL", "gpt-5-mini")
+OPENAI_IMAGE_MODEL = setting("OpenAI_api", "OPENAI_IMAGE_MODEL", "gpt-image-2")
+OPENWEATHER_API_KEY = setting("Openweather_api", "OPENWEATHER_API_KEY")
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO lines contain the bot token
 logger = logging.getLogger(__name__)
 
+DONE = '✅️ Meow! 😻️ /help'
+FAILED = '❌️ Meow? 😼️ /help'
+URL_RE = re.compile(r"https?://\S+")
+# New messages only (edits are ignored), from allowed users only.
+AUTHORIZED = filters.UpdateType.MESSAGE & filters.User(user_id=ALLOWED_USER_IDS)
+UNAUTHORIZED = filters.UpdateType.MESSAGE & ~filters.User(user_id=ALLOWED_USER_IDS)
 
-def play_sound(sound_path):
-    """Play sound using aplay asynchronously."""
-    subprocess.Popen(
-        ["aplay", "-D", "hw:0,0", "-c", "2", "-q", sound_path], 
-        stdout=subprocess.DEVNULL, 
-        stderr=subprocess.DEVNULL
+
+# --- helpers -----------------------------------------------------------------
+
+def post_to_printer(text=None, image=None, font=None, size=None, feed=0):
+    """Queue text and/or an image (bytes) on the print server."""
+    data = {"feed": feed}
+    if text is not None:
+        data["text"] = text
+    if font:
+        data["font"] = font
+    if size:
+        data["size"] = size
+    files = {"image": ("image", image)} if image is not None else None
+    response = requests.post(PRINTER_URL, data=data, files=files, timeout=60)
+    if not response.ok:
+        raise RuntimeError(f"print server answered {response.status_code}: {response.text.strip()}")
+
+
+def get_json(url, **kwargs):
+    response = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=30, **kwargs)
+    response.raise_for_status()
+    return response.json()
+
+
+def play_sound(name):
+    """Play Sound/<name>.wav without waiting for it."""
+    try:
+        subprocess.Popen(
+            ["aplay", "-D", "hw:0,0", "-c", "2", "-q", str(ROOT / "Sound" / f"{name}.wav")],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as e:
+        logger.warning("Cannot play sound %s: %s", name, e)
+
+
+def command_text(update):
+    """What follows the command, newlines included: '/qr a\\nb' -> 'a\\nb'."""
+    parts = update.message.text.split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+async def run_job(update, start_message, sound, job, after=None):
+    """Announce, play a sound, run the blocking job in a thread, then report.
+    A job returning bytes gets them sent back as a photo."""
+    await update.message.reply_text(start_message)
+    play_sound(sound)
+    try:
+        result = await asyncio.to_thread(job)
+    except Exception:
+        logger.exception("Job failed for %r", update.message.text)
+        await update.message.reply_text(FAILED)
+        return
+    if isinstance(result, bytes):
+        await update.message.reply_photo(result)
+    await update.message.reply_text(DONE)
+    if after:
+        await update.message.reply_text(after)
+
+
+# --- jobs (blocking, run in a thread) ----------------------------------------
+
+def print_metar(icao):
+    report = subprocess.run(["weather", icao, "-qmv"], capture_output=True, text=True, timeout=60, check=True).stdout
+    post_to_printer(text=report, font="ocr_b.ttf", size=22, feed=100)
+
+
+def print_meteo(city):
+    response = get_json(
+        "https://api.openweathermap.org/data/2.5/weather",
+        params={"q": city, "lang": "fr", "units": "metric", "appid": OPENWEATHER_API_KEY},
+    )
+    main, wind = response['main'], response['wind']
+    date = datetime.fromtimestamp(response['dt']).strftime("%a %d %b %Y, %H:%M:%S")
+    sunrise = datetime.fromtimestamp(response['sys']['sunrise']).strftime("%H:%M")
+    sunset = datetime.fromtimestamp(response['sys']['sunset']).strftime("%H:%M")
+    post_to_printer(
+        text=(
+            f"Ciel: {response['weather'][0]['description']}\n"
+            f"Température: {main['temp']}°c\n"
+            f"Ressentie: {main['feels_like']}°c\n"
+            f"Minimale: {main['temp_min']}°c\n"
+            f"Maximale: {main['temp_max']}°c\n"
+            f"Pression: {main['pressure']}hPa\n"
+            f"Humidité: {main['humidity']}%\n"
+            f"Visibilité: {response.get('visibility', '?')}m\n"
+            f"Vent: {wind['speed']}m/s, {wind.get('deg', '?')}°\n"
+            f"Nuages: {response['clouds']['all']}%\n"
+            f"Levé: {sunrise}\n"
+            f"Couché: {sunset}\n\n"
+            f"Ville: {response['name']}\n"
+            f"{date}"
+        ),
+        font="Lucida_Console_Regular.ttf",
+        size=22,
+        feed=100,
+    )
+    icon = requests.get(f"https://openweathermap.org/img/wn/{response['weather'][0]['icon']}@4x.png", timeout=30)
+    icon.raise_for_status()
+    post_to_printer(image=icon.content)
+
+
+def print_web_page(url):
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / "page.png"
+        # wkhtmltoimage often exits with 1 on minor load errors while still rendering the page
+        subprocess.run(
+            ["wkhtmltoimage", "--quiet", "--width", "384", "--disable-local-file-access", url, str(output)],
+            timeout=120,
+        )
+        if not output.is_file() or output.stat().st_size == 0:
+            raise RuntimeError(f"wkhtmltoimage could not render {url}")
+        post_to_printer(image=output.read_bytes())
+
+
+def print_iss():
+    astros = get_json("http://api.open-notify.org/astros.json")
+    people = "".join(f'{d["name"]} ({d["craft"]})\n' for d in astros['people'])
+    post_to_printer(text=f"There are currently {astros['number']} astronauts in orbit:\n{people}", size=24, feed=100)
+
+
+def print_address(lat, lon):
+    location = get_json(
+        "https://nominatim.openstreetmap.org/reverse",
+        params={"lat": lat, "lon": lon, "format": "json"},
+    )['display_name']
+    post_to_printer(text=location, size=24, feed=100)
+
+
+def print_qr(code):
+    """Print a plain QR code and its text, return a fancy one for Telegram."""
+    qr = qrcode.QRCode(version=4, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=10, border=4)
+    qr.add_data(code)
+    fancy = BytesIO()
+    qr.make_image(
+        image_factory=StyledPilImage,
+        module_drawer=CircleModuleDrawer(),
+        color_mask=SquareGradiantColorMask(),
+    ).save(fancy)
+    post_to_printer(image=paper_wallet.qr_png(code))
+    post_to_printer(text=code, size=24, feed=100)
+    return fancy.getvalue()
+
+
+COINS = [
+    ("bitcoin", "Bitcoin (BTC)"),
+    ("ethereum", "Ethereum (ETH)"),
+    ("basic-attention-token", "Basic Attention Token (BAT)"),
+    ("solana", "Solana (SOL)"),
+    ("cardano", "Cardano (ADA)"),
+    ("terra-luna", "Terra-Luna (LUNA)"),
+    ("avalanche-2", "Avalanche (AVAX)"),
+    ("polkadot", "Polkadot (DOT)"),
+    ("aave", "Aave (AAVE)"),
+    ("swissborg", "SwissBorg (CHSB)"),
+]
+
+
+def print_crypto():
+    prices = get_json(
+        "https://api.coingecko.com/api/v3/simple/price",
+        params={
+            'ids': ",".join(coin for coin, _ in COINS),
+            'vs_currencies': 'eur,usd',
+            'include_last_updated_at': 'true',
+        },
+    )
+    blocks = []
+    for coin, label in COINS:
+        if coin not in prices:  # delisted or renamed on CoinGecko
+            logger.warning("CoinGecko has no price for %s", coin)
+            continue
+        price = prices[coin]
+        time = datetime.fromtimestamp(price['last_updated_at']).strftime("%H:%M:%S")
+        blocks.append(f"{label}:\n{price['eur']} EUR\n{price['usd']} USD\n{time}\n")
+    separator = "-" * 20
+    date = datetime.now().strftime("%d/%m/%y")
+    text = f"Coingecko.com {date}\n\n{separator}\n" + f"{separator}\n".join(blocks) + separator
+    post_to_printer(text=text, size=24, feed=100)
+
+
+WALLETS = {
+    "btc": (paper_wallet.btc_wallet, "https://mempool.space/address/{}", "mempool.space", "btc_logo.png"),
+    "eth": (paper_wallet.eth_wallet, "https://etherscan.io/address/{}", "etherscan.io", "eth_logo.png"),
+}
+
+
+def print_paper_wallet(coin):
+    generate, explorer_url, explorer, logo = WALLETS[coin]
+    private_key, address = generate()
+
+    def spaced(s):
+        return " ".join(s[i:i + 30] for i in range(0, len(s), 30))
+
+    separator = "-" * 30
+    # Printed upside down: the last job comes out on top.
+    for job in (
+        {"text": "DO NOT LOSE OR SHARE THIS PRIVATE KEY !"},
+        {"image": paper_wallet.qr_png(private_key)},
+        {"text": spaced(private_key)},
+        {"text": "PRIVATE KEY:"},
+        {"text": separator, "feed": 100},
+        {"image": paper_wallet.qr_png(explorer_url.format(address))},
+        {"text": f"Balance & transactions: ({explorer})", "feed": 100},
+        {"text": separator, "feed": 100},
+        {"image": paper_wallet.qr_png(address)},
+        {"text": spaced(address)},
+        {"text": "PUBLIC KEY:", "feed": 100},
+        {"image": (HERE / logo).read_bytes(), "feed": 100},
+    ):
+        post_to_printer(**job)
+
+
+def openai_client():
+    return OpenAI(api_key=OPENAI_API_KEY)
+
+
+def print_gpt(prompt):
+    response = openai_client().chat.completions.create(
+        model=OPENAI_CHAT_MODEL,
+        messages=[
+            {"role": "system", "content": "I'm a kitty helpful assistant."},
+            {"role": "user", "content": prompt},
+        ],
+    )
+    post_to_printer(text=response.choices[0].message.content, font="VG5000-Regular_web.ttf", size=30, feed=100)
+
+
+def print_dalle(prompt):
+    response = openai_client().images.generate(model=OPENAI_IMAGE_MODEL, prompt=prompt, size="1024x1024")
+    image = base64.b64decode(response.data[0].b64_json)
+    post_to_printer(image=image, feed=100)
+    return image
+
+
+# --- Telegram handlers -------------------------------------------------------
+
+async def start(update, context):
+    play_sound("start")
+    await update.message.reply_text(
+        '🏁️ 😻 MeowwWelcome!\n\nYou can send /help to know what I can do\n\n'
+        f'(chat id for ALERT_CHAT_IDS: {update.effective_chat.id})'
     )
 
 
-def make_api_request(url):
-    """Make API request and return the JSON response."""
-    try:
-        response = requests.get(url)
-        response.raise_for_status()  # Raises an HTTPError for bad responses (4xx or 5xx)
-        return response.json()
-    except requests.exceptions.RequestException as e:
-        logger.error(f"API request failed. URL: {url}. Error: {e}")
-        return None
-
-
-def save_text_to_file(file_path, content):
-    """Save text content to a file."""
-    with open(file_path, 'w') as file:
-        file.write(content)
-
-
-def send_image_to_printer(image_path):
-    """Send image to the printer using curl."""
-    try:
-        os.system(f"curl --location -X POST --form 'image=@\"{image_path}\"' 'localhost:5000'")
-        print('Image successfully sent to the printer!')
-
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        print('Failed to send image to the printer.')
-
-
-# Define a few command handlers. These usually take the two arguments update and
-# context. Error handlers also receive the raised TelegramError object in error.
-def start(update, context):
-    """Send a message when the command /start is issued."""
-    play_sound(f"{HOME_PATH}/Sound/start.wav")
-    update.message.reply_text('🏁️ 😻 MeowwWelcome!\n\nYou can send /help to know what I can do')
-
-
-def help(update, context):
-    """Send a message when the command /help is issued."""
-    play_sound(f"{HOME_PATH}/Sound/help.wav")
-    update.message.reply_text(
+async def help_command(update, context):
+    play_sound("help")
+    await update.message.reply_text(
         '📃️ Write me a message.\n\n'
         '🖼️ 📷️ Send me a picture.\n\n'
         '💻️ Send me an URL to print web page.\n\n'
-        '\u20BF /btc - to print a Bitcoin paper wallet.\n\n'
+        '₿ /btc - to print a Bitcoin paper wallet.\n\n'
         'Ξ /eth - to print a Ethereum paper wallet.\n\n'
         '📉️📈️ /crypto - to print current prices.\n\n'
-        '🖥️ /job - to print jobs of the day.\n\n'
         '🚀️ /iss - to know peoples in space.\n\n'
-        '🔳️ /qr <text> - to get & print QR-Code.\n\n'
-        '🌤️ /meteo <city> - to print weather.\n\n'
-        '🛬️🛫️ /weather <ICAO> - to print METAR weather.\n\n'
-        '🌌️ /astro <sign> - to print horoscope.\n\n'
-        '🔢️ /number <1234> - to print some info about it.\n\n'
-        '🗺️ /geo <45.12345 04.12345> - to print address.\n\n'
-        '🤖️ /gpt <prompt> - to have a response from OpenAI GPT-3.5 to the given prompt.\n\n'
-        '🤖️ /dalle <prompt> - to have an image from OpenAI Dall-e to the given prompt.\n\n'
+        '🔳️ /qr [text] - to get & print QR-Code.\n\n'
+        '🌤️ /meteo [city] - to print weather.\n\n'
+        '🛬️🛫️ /weather [ICAO] - to print METAR weather.\n\n'
+        '🗺️ /geo [45.12345 4.12345] - to print address.\n\n'
+        '🤖️ /gpt [prompt] - to have a response from OpenAI GPT to the given prompt.\n\n'
+        '🤖️ /dalle [prompt] - to have an image from OpenAI to the given prompt.\n\n'
+        '⬆️ /feed - to roll out some paper.\n\n'
         'I take care of the 🖨️ 😽️'
     )
 
 
-def reboot(update, context):
-    """Reboot the system"""
-    update.message.reply_text('🔃 I reboot the system... 🐈')
-    os.system("sudo reboot")
+async def reboot(update, context):
+    await update.message.reply_text('🔃 I reboot the system... 🐈')
+    subprocess.run(["sudo", "reboot"])
 
 
-def shutdown(update, context):
-    """Shutdown the system"""
-    update.message.reply_text('🔌 I shutdown the system... 😿')
-    os.system("sudo halt")
+async def shutdown(update, context):
+    await update.message.reply_text('🔌 I shutdown the system... 😿')
+    subprocess.run(["sudo", "halt"])
 
 
-def feed(update, context):
-    """Roll out some paper of the printer when /feed is issued."""
-    play_sound(f"{HOME_PATH}/Sound/feed.wav")
-    update.message.reply_text("⬆️ I roll out some paper... 😺️")
-    os.system("curl --location -X POST --form 'feed=\"100\"' 'localhost:5000'")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
+async def feed(update, context):
+    await run_job(update, "⬆️ I roll out some paper... 😺️", "feed", lambda: post_to_printer(feed=100))
 
 
-def weather(update, context):
-    """Print the airport weather when the command /weather is issued."""
-    update.message.reply_text('🛬️🛫️ I print the airport weather... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/weather.wav")
-    weather = update.message.text
-    weather = weather.replace("/weather ", "")
-    os.system(f'weather {weather} -qmv | sed "s/;/,/g" > "{HOME_PATH}/app/meteo+/weather.txt"')
-    os.system(f"cd {HOME_PATH}/app/meteo+ && ./weather.sh")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
+async def weather(update, context):
+    icao = command_text(update).upper()
+    if not re.fullmatch(r"[A-Z0-9]{3,4}", icao):
+        await update.message.reply_text("Usage: /weather <ICAO>, e.g. /weather LFLL")
+        return
+    await run_job(update, '🛬️🛫️ I print the airport weather... 😺️', "weather", lambda: print_metar(icao))
 
 
-def meteo(update, context):
-    """Print the city weather when the command /meteo is issued."""
-    update.message.reply_text('🌤️ I print the city weather... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/meteo.wav")
-    city_name = update.message.text
-    city_name = city_name.replace("/meteo ", "")
-    r = make_api_request(f'https://api.openweathermap.org/data/2.5/weather?q={city_name}&lang=fr&units=metric&appid={OPENWEATHER_API_KEY}')
-
-    if r is not None:
-        response = r
-
-        desc = response['weather'][0]['description']
-        icon = response['weather'][0]['icon']
-        temp = response['main']['temp']
-        temp_feels = response['main']['feels_like']
-        temp_min = response['main']['temp_min']
-        temp_max = response['main']['temp_max']
-        pres = response['main']['pressure']
-        hum = response['main']['humidity']
-        vis = response['visibility']
-        wind_speed = response['wind']['speed']
-        wind_dir = response['wind']['deg']
-        clouds = response['clouds']['all']
-
-        dt = response['dt']
-        dt = datetime.fromtimestamp(dt)
-        date = dt.strftime("%a %d %b %Y, %H:%M:%S")
-        sunrise = response['sys']['sunrise']
-        sunrise = datetime.fromtimestamp(sunrise)
-        sunrise_date = sunrise.strftime("%H:%M")
-        sunset = response['sys']['sunset']
-        sunset = datetime.fromtimestamp(sunset)
-        sunset_date = sunset.strftime("%H:%M")
-
-        city = response['name']
-
-        save_text_to_file(
-            f"{HOME_PATH}/app/meteo+/meteo.txt",
-            f"Ciel: {desc}\n"
-            f"Température: {temp}°c\n"
-            f"Ressentie: {temp_feels}°c\n"
-            f"Minimale: {temp_min}°c\n"
-            f"Maximale: {temp_max}°c\n"
-            f"Pression: {pres}hPa\n"
-            f"Humidité: {hum}%\n"
-            f"Visibilité: {vis}m\n"
-            f"Vent: {wind_speed}m/s, {wind_dir}°\n"
-            f"Nuages: {clouds}%\n"
-            f"Levé: {sunrise_date}\n"
-            f"Couché: {sunset_date}\n\n"
-            f"Ville: {city}\n"
-            f"{date}"
-        )
-
-        os.system(f'wget -P {HOME_PATH}/app/meteo+ https://openweathermap.org/img/wn/{icon}@4x.png')
-        os.system(f'mv {HOME_PATH}/app/meteo+/{icon}@4x.png {HOME_PATH}/app/meteo+/icon.png')
-        os.system(f"cd {HOME_PATH}/app/meteo+ && ./meteo.sh")
-        send_image_to_printer(f"{HOME_PATH}/app/meteo+/icon.png")
-        update.message.reply_text('✅️ Meow! 😻️ /help')
-    else:
-        update.message.reply_text('❌️ Meow? 😼️ /help')
+async def meteo(update, context):
+    city = command_text(update)
+    if not city:
+        await update.message.reply_text("Usage: /meteo <city>")
+        return
+    await run_job(update, '🌤️ I print the city weather... 😺️', "meteo", lambda: print_meteo(city))
 
 
-def job(update, context):
-    """Send a message and print the jobs when the command /meteo is issued."""
-    update.message.reply_text('🖥️ I print the jobs... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/job.wav")
-    os.system(f"cd {HOME_PATH}/app/job && ./job.sh")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
-
-
-def text(update, context):
-    """Print the user message."""
-    update.message.reply_text("📃️ I print what you wrote... 😺️")
-    play_sound(f"{HOME_PATH}/Sound/message.wav")
-    f = open(f"{HOME_PATH}/app/message/message.txt", "w")
-    msg = update.message.text
-    f.write(msg.replace(";", ","))
-    f.close()
-    os.system(f"cd {HOME_PATH}/app/message && ./message.sh")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
-
-
-def image(update, context):
-    """Print the user image."""
-    update.message.reply_text("🖼️📷️ I print it right away... 😺️")
-    play_sound(f"{HOME_PATH}/Sound/photo.wav")
-
-    file = update.message.photo[-1].file_id
-    obj = context.bot.get_file(file)
-    obj.download(custom_path=f'{HOME_PATH}/app/telegram_bot/file.jpg')
-
-    send_image_to_printer(f"{HOME_PATH}/app/telegram_bot/file.jpg")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
-
-
-def regex(update, context):
-    """Print the user URL."""
-    update.message.reply_text('💻️ I print this page right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/url.wav")
-    os.system(f'wkhtmltoimage --width 384 "{update.message.text}" "{HOME_PATH}/app/web_print/test.png"')
-    send_image_to_printer(f"{HOME_PATH}/app/web_print/test.png")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
-
-
-def iss(update, context):
-    """Return and print the astronauts name when the command /iss is issued."""
-    update.message.reply_text('🚀️ I print astronauts names right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/iss.wav")
-    r = make_api_request("http://api.open-notify.org/astros.json")
-    if r is not None:
-        astros = r
-        people = astros['people']
-
-        people_in_space = []
-        for d in people:
-            people_in_space.append(f'{d["name"]} ({d["craft"]})\n')
-
-        iss_info = "There are currently {} astronauts in orbit:\n{}.".format(astros['number'], ''.join(people_in_space))
-        payload = {'text': iss_info[:-1], 'size': '24', 'feed': '100'}
-        requests.post('http://localhost:5000', data=payload)
-        update.message.reply_text('✅️ Meow! 😻️ /help')
-    else:
-        update.message.reply_text('❌️ Meow? 😼️ /help')
-
-
-def number(update, context):
-    """Return and print the number info when the command /number is issued."""
-    update.message.reply_text('🔢️ I print number informations right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/number.wav")
-    number = update.message.text
-    number = number.replace("/number ", "")
-
-    r = make_api_request(f'http://numbersapi.com/{number}/trivia?json')
-
-    if r is not None:
-        number_res = r['text']
-
-        os.system(f'curl --location -X POST --form \'text="{number_res}"\' --form \'feed="100"\' \'localhost:5000\'')
-        update.message.reply_text('✅️ Meow! 😻️ /help')
-    else:
-        update.message.reply_text('❌️ Meow? 😼️ /help')
-
-
-def geo(update, context):
-    """Return and print the address of coordonates when the command /geo is issued."""
-    update.message.reply_text('🗺️ I print the address right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/geo.wav")
-    geo = update.message.text
-    geo = geo.replace("/geo ", "")
-    lat = geo[0:8]
-    lon = geo[9:21]
-
-    r = make_api_request(f'https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lon}&format=json')
-
-    if r is not None:
-        location = r['display_name']
-
-        os.system(f'curl --location -X POST --form \'text="{location}"\' --form \'size="24"\' --form \'feed="100"\' \'localhost:5000\'')
-        update.message.reply_text('✅️ Meow! 😻️ /help')
-    else:
-        update.message.reply_text('❌️ Meow? 😼️ /help')
-
-
-def qr(update, context):
-    """Return and print the QR Code when the command /qr is issued."""
-    update.message.reply_text('🔳️ I print the QR-Code right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/qrcode.wav")
-    code = update.message.text
-    code = code.replace("/qr ", "")
-    qr = qrcode.QRCode(
-        version=4,
-        error_correction=qrcode.constants.ERROR_CORRECT_M,
-        box_size=10,
-        border=4,
-    )
-    qr.add_data(code)
-
-    img_1 = qr.make_image(
-        back_color=(255, 195, 235),
-        fill_color=(55, 95, 35),
-        image_factory=StyledPilImage,
-        module_drawer=CircleModuleDrawer(),
-        color_mask=SquareGradiantColorMask()
-    )
-    img_2 = qr.make_image(image_factory=StyledPilImage)
-    type(img_1)
-    type(img_2)
-    img_1.save(f'{HOME_PATH}/app/telegram_bot/qrcode1.png')
-    img_2.save(f'{HOME_PATH}/app/telegram_bot/qrcode.png')
-    send_image_to_printer(f"{HOME_PATH}/app/telegram_bot/qrcode.png")
-    os.system(f'curl --location -X POST --form "text={code}" --form "size=24" --form "feed=100" "localhost:5000"')
-    update.message.reply_photo(open(f'{HOME_PATH}/app/telegram_bot/qrcode1.png', 'rb'))
-    update.message.reply_text('✅️ Meow! 😻️ /help')
-
-
-def astro(update, context):
-    """Print the astro when the command /astro is issued."""
-    update.message.reply_text('🌌️ I print the horoscope right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/astro.wav")
-    sign = update.message.text
-    sign = sign.replace("/astro ", "")
-    r = requests.post(f'https://aztro.sameerkumar.website/?sign={sign}&day=today')
-
-    if r is not None:
-        response = r
-
-        dt = response['current_date']
-        compat = response['compatibility']
-        lucky_time = response['lucky_time']
-        lucky_num = response['lucky_number']
-        color = response['color']
-        dt_range = response['date_range']
-        mood = response['mood']
-        desc = response['description']
-
-        save_text_to_file(
-            f'{HOME_PATH}/app/astro/astro.txt',
-            (f'{dt}\n\n"{desc}"\n\n{dt_range}\nCompatibility: {compat}\n'
-             f'Lucky time: {lucky_time}\nLucky number: {lucky_num}\n'
-             f'Color: {color}\nMood: {mood}')
-        )
-
-        os.system(f'cd {HOME_PATH}/app/astro && ./astro.sh')
-        update.message.reply_text('✅️ Meow! 😻️ /help')
-
-    else:
-        update.message.reply_text('❌️ Meow? 😼️ /help')
-
-
-def crypto(update, context):
-    """Return and print the crypto prices when the command /crypto is issued."""
-    update.message.reply_text('📉️📈️ I print current prices right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/btc.wav")
-    r = requests.get(
-        "https://api.coingecko.com/api/v3/simple/price",
-        params={
-            'ids': 'bitcoin,ethereum,basic-attention-token,solana,cardano,terra-luna,avalanche-2,polkadot,aave,swissborg',
-            'vs_currencies': 'eur,usd',
-            'include_last_updated_at': 'true'
-        }
+async def text(update, context):
+    message = update.message.text
+    await run_job(
+        update, "📃️ I print what you wrote... 😺️", "message",
+        lambda: post_to_printer(text=message, font="VG5000-Regular_web.ttf", size=26, feed=100),
     )
 
-    if r.status_code == 200:
-        cryptos = r.json()
 
-        btc = cryptos['bitcoin']
-        btc_eur = btc['eur']
-        btc_usd = btc['usd']
-        btc_stp = btc['last_updated_at']
-        btc_dt = datetime.fromtimestamp(btc_stp)
-        btc_time = btc_dt.strftime("%H:%M:%S")
-
-        eth = cryptos['ethereum']
-        eth_eur = eth['eur']
-        eth_usd = eth['usd']
-        eth_stp = eth['last_updated_at']
-        eth_dt = datetime.fromtimestamp(eth_stp)
-        eth_time = eth_dt.strftime("%H:%M:%S")
-
-        bat = cryptos['basic-attention-token']
-        bat_eur = bat['eur']
-        bat_usd = bat['usd']
-        bat_stp = bat['last_updated_at']
-        bat_dt = datetime.fromtimestamp(bat_stp)
-        bat_time = bat_dt.strftime("%H:%M:%S")
-
-        sol = cryptos['solana']
-        sol_eur = sol['eur']
-        sol_usd = sol['usd']
-        sol_stp = sol['last_updated_at']
-        sol_dt = datetime.fromtimestamp(sol_stp)
-        sol_time = sol_dt.strftime("%H:%M:%S")
-
-        ada = cryptos['cardano']
-        ada_eur = ada['eur']
-        ada_usd = ada['usd']
-        ada_stp = ada['last_updated_at']
-        ada_dt = datetime.fromtimestamp(ada_stp)
-        ada_time = ada_dt.strftime("%H:%M:%S")
-
-        luna = cryptos['terra-luna']
-        luna_eur = luna['eur']
-        luna_usd = luna['usd']
-        luna_stp = luna['last_updated_at']
-        luna_dt = datetime.fromtimestamp(luna_stp)
-        luna_time = luna_dt.strftime("%H:%M:%S")
-
-        avax = cryptos['avalanche-2']
-        avax_eur = avax['eur']
-        avax_usd = avax['usd']
-        avax_stp = avax['last_updated_at']
-        avax_dt = datetime.fromtimestamp(avax_stp)
-        avax_time = avax_dt.strftime("%H:%M:%S")
-
-        dot = cryptos['polkadot']
-        dot_eur = dot['eur']
-        dot_usd = dot['usd']
-        dot_stp = dot['last_updated_at']
-        dot_dt = datetime.fromtimestamp(dot_stp)
-        dot_time = dot_dt.strftime("%H:%M:%S")
-
-        aave = cryptos['aave']
-        aave_eur = aave['eur']
-        aave_usd = aave['usd']
-        aave_stp = aave['last_updated_at']
-        aave_dt = datetime.fromtimestamp(aave_stp)
-        aave_time = aave_dt.strftime("%H:%M:%S")
-
-        chsb = cryptos['swissborg']
-        chsb_eur = chsb['eur']
-        chsb_usd = chsb['usd']
-        chsb_stp = chsb['last_updated_at']
-        chsb_dt = datetime.fromtimestamp(chsb_stp)
-        chsb_time = chsb_dt.strftime("%H:%M:%S")
-
-        dt = datetime.fromtimestamp(btc_stp)
-        date = dt.strftime("%d/%m/%y")
-        crypto_info = (
-            f"Coingecko.com {date}\n\n--------------------\n"
-            f"Bitcoin (BTC):\n{btc_eur} EUR\n{btc_usd} USD\n{btc_time}\n"
-            f"--------------------\n"
-            f"Ethereum (ETH):\n{eth_eur} EUR\n{eth_usd} USD\n{eth_time}\n"
-            f"--------------------\n"
-            f"Basic Attention Token (BAT):\n{bat_eur} EUR\n{bat_usd} USD\n{bat_time}\n"
-            f"--------------------\n"
-            f"Solana (SOL):\n{sol_eur} EUR\n{sol_usd} USD\n{sol_time}\n"
-            f"--------------------\n"
-            f"Cardano (ADA):\n{ada_eur} EUR\n{ada_usd} USD\n{ada_time}\n"
-            f"--------------------\n"
-            f"Terra-Luna (LUNA):\n{luna_eur} EUR\n{luna_usd} USD\n{luna_time}\n"
-            f"--------------------\n"
-            f"Avalanche (AVAX):\n{avax_eur} EUR\n{avax_usd} USD\n{avax_time}\n"
-            f"--------------------\n"
-            f"Polkadot (DOT):\n{dot_eur} EUR\n{dot_usd} USD\n{dot_time}\n"
-            f"--------------------\n"
-            f"Aave (AAVE):\n{aave_eur} EUR\n{aave_usd} USD\n{aave_time}\n"
-            f"--------------------\n"
-            f"SwissBorg (CHSB):\n{chsb_eur} EUR\n{chsb_usd} USD\n{chsb_time}\n"
-            f"--------------------"
-        )
-
-        os.system(f'curl --location -X POST --form \'text="{crypto_info}"\' --form \'size="24"\' --form \'feed="100"\' \'localhost:5000\'')
-        update.message.reply_text('✅️ Meow! 😻️ /help')
-        update.message.reply_text('🚀️🌙️ TO THE MOON ! 😻️')
-    else:
-        update.message.reply_text('❌️ Meow? 😼️ /help')
+async def image(update, context):
+    file = await update.message.photo[-1].get_file()
+    data = bytes(await file.download_as_bytearray())
+    await run_job(update, "🖼️📷️ I print it right away... 😺️", "photo", lambda: post_to_printer(image=data))
 
 
-def BTC_paper_wallet(update, context):
-    """Print a new Bitcoin paper wallet when the command /btc is issued"""
-    update.message.reply_text('I print the \u20BF paper wallet right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/btc.wav")
-    os.system(f"cd {HOME_PATH}/app/btc_paper_wallet && ./btcpaperwallet.sh")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
-    update.message.reply_text('⚠️⚠️ DO NOT LOSE OR SHARE YOUR PRIVATE KEY ! ⚠️⚠️')
+async def url(update, context):
+    link = URL_RE.search(update.message.text).group()
+    await run_job(update, '💻️ I print this page right away... 😺️', "url", lambda: print_web_page(link))
 
 
-def ETH_paper_wallet(update, context):
-    """Print a new Ethereum paper wallet when the command /eth is issued"""
-    update.message.reply_text('I print the Ξ paper wallet right away... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/btc.wav")
-    os.system(f"cd {HOME_PATH}/app/eth_paper_wallet && ./ethpaperwallet.sh")
-    update.message.reply_text('✅️ Meow! 😻️ /help')
-    update.message.reply_text('⚠️⚠️ DO NOT LOSE OR SHARE YOUR PRIVATE KEY ! ⚠️⚠️')
+async def iss(update, context):
+    await run_job(update, '🚀️ I print astronauts names right away... 😺️', "iss", print_iss)
 
 
-def GPT(update, context):
-    """Print the response from GPT-3.5 to the given prompt"""
-    update.message.reply_text('🤖️💬️ I print the response... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/message.wav")
-    gpt = update.message.text
-    gpt = gpt.replace("/gpt ", "")
-    os.system(f'cd "{HOME_PATH}/app/gpt" && python3 gpt.py "{gpt}"')
-    os.system(f'cd "{HOME_PATH}/app/gpt" && ./gpt.sh')
-    update.message.reply_text('✅️ Meow! 😻️ /help')
+async def geo(update, context):
+    try:
+        lat, lon = (float(x) for x in re.split(r"[,\s]+", command_text(update)))
+    except ValueError:
+        await update.message.reply_text("Usage: /geo <latitude> <longitude>, e.g. /geo 45.12345 4.12345")
+        return
+    await run_job(update, '🗺️ I print the address right away... 😺️', "geo", lambda: print_address(lat, lon))
 
 
-def Dall_e(update, context):
-    """Print the image from Dall-e to the given prompt"""
-    update.message.reply_text('🤖️🖼️ I print the image... 😺️')
-    play_sound(f"{HOME_PATH}/Sound/photo.wav")
-    dalle = update.message.text
-    dalle = dalle.replace("/dalle ", "")
-    os.system(f'cd "{HOME_PATH}/app/dall_e" && python3 dalle.py "{dalle}"')
-    os.system(f'cd "{HOME_PATH}/app/dall_e" && ./dalle.sh')
-    update.message.reply_photo(open(HOME_PATH + "/app/dall_e/dalle.png", "rb"))
-    update.message.reply_text('✅️ Meow! 😻️ /help')
+async def qr(update, context):
+    code = command_text(update)
+    if not code:
+        await update.message.reply_text("Usage: /qr <text>")
+        return
+    await run_job(update, '🔳️ I print the QR-Code right away... 😺️', "qrcode", lambda: print_qr(code))
 
 
-def error(update, context):
-    """Log Errors caused by Updates."""
-    logger.warning(f'Erreur lors de la mise à jour de "{update}". Erreur rencontrée : "{context.error}"')
-    update.message.reply_text('❌️ Meow? 😼️ /help')
+async def crypto(update, context):
+    await run_job(
+        update, '📉️📈️ I print current prices right away... 😺️', "btc", print_crypto,
+        after='🚀️🌙️ TO THE MOON ! 😻️',
+    )
+
+
+async def btc(update, context):
+    await run_job(
+        update, 'I print the ₿ paper wallet right away... 😺️', "btc", lambda: print_paper_wallet("btc"),
+        after='⚠️⚠️ DO NOT LOSE OR SHARE YOUR PRIVATE KEY ! ⚠️⚠️',
+    )
+
+
+async def eth(update, context):
+    await run_job(
+        update, 'I print the Ξ paper wallet right away... 😺️', "btc", lambda: print_paper_wallet("eth"),
+        after='⚠️⚠️ DO NOT LOSE OR SHARE YOUR PRIVATE KEY ! ⚠️⚠️',
+    )
+
+
+async def gpt(update, context):
+    prompt = command_text(update)
+    if not prompt:
+        await update.message.reply_text("Usage: /gpt <prompt>")
+        return
+    await run_job(update, '🤖️💬️ I print the response... 😺️', "message", lambda: print_gpt(prompt))
+
+
+async def dalle(update, context):
+    prompt = command_text(update)
+    if not prompt:
+        await update.message.reply_text("Usage: /dalle <prompt>")
+        return
+    await run_job(update, '🤖️🖼️ I print the image... 😺️', "photo", lambda: print_dalle(prompt))
+
+
+async def unknown_command(update, context):
+    await update.message.reply_text(FAILED)
+
+
+async def refuse(update, context):
+    user = update.effective_user
+    if user is None:
+        return
+    logger.warning("Refused Telegram user %s", user.id)
+    await update.message.reply_text(
+        f"⛔️ Access denied. Your Telegram id is {user.id}: "
+        "add it to ALLOWED_USER_IDS in app/config/config.ini, then restart the bot."
+    )
+
+
+async def error(update, context):
+    """Log errors caused by updates."""
+    logger.error("Error while handling an update", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        await update.effective_message.reply_text(FAILED)
+
+
+COMMANDS = {
+    "start": start,
+    "help": help_command,
+    "feed": feed,
+    "reboot": reboot,
+    "shutdown": shutdown,
+    "weather": weather,
+    "meteo": meteo,
+    "iss": iss,
+    "geo": geo,
+    "qr": qr,
+    "btc": btc,
+    "eth": eth,
+    "crypto": crypto,
+    "gpt": gpt,
+    "dalle": dalle,
+}
 
 
 def main():
     """Start the bot."""
-    # Create the Updater and pass it your bot's token.
-    # Make sure to set use_context=True to use the new context based callbacks
-    # Post version 12 this will no longer be necessary
-    updater = Updater(TOKEN, use_context=True)
-    # Get the dispatcher to register handlers
-    dp = updater.dispatcher
-
-    # on different commands - answer in Telegram
-    dp.add_handler(CommandHandler("start", start))
-    dp.add_handler(CommandHandler("help", help))
-    dp.add_handler(CommandHandler("feed", feed))
-    dp.add_handler(CommandHandler("reboot", reboot))
-    dp.add_handler(CommandHandler("shutdown", shutdown))
-    dp.add_handler(CommandHandler("weather", weather))
-    dp.add_handler(CommandHandler("meteo", meteo))
-    dp.add_handler(CommandHandler("job", job))
-    dp.add_handler(CommandHandler("iss", iss))
-    dp.add_handler(CommandHandler("number", number))
-    dp.add_handler(CommandHandler("geo", geo))
-    dp.add_handler(CommandHandler("qr", qr))
-    dp.add_handler(CommandHandler("astro", astro))
-    dp.add_handler(CommandHandler("btc", BTC_paper_wallet))
-    dp.add_handler(CommandHandler("eth", ETH_paper_wallet))
-    dp.add_handler(CommandHandler("crypto", crypto))
-    dp.add_handler(CommandHandler("gpt", GPT))
-    dp.add_handler(CommandHandler("dalle", Dall_e))
-
-    dp.add_handler(MessageHandler(Filters.regex('https://') | Filters.regex('http://'), regex))
-    dp.add_handler(MessageHandler(Filters.text, text))
-    dp.add_handler(MessageHandler(Filters.photo, image))
-
-    # log all errors
-    dp.add_error_handler(error)
-
-    # Start the Bot
-    updater.start_polling()
-
-    # Run the bot until you press Ctrl-C or the process receives SIGINT,
-    # SIGTERM or SIGABRT. This should be used most of the time, since
-    # start_polling() is non-blocking and will stop the bot gracefully.
-    updater.idle()
+    if not TOKEN:
+        raise SystemExit("TELEGRAM_BOT_TOKEN is missing in app/config/config.ini")
+    if not ALLOWED_USER_IDS:
+        logger.warning("ALLOWED_USER_IDS is empty: every request will be refused")
+    application = Application.builder().token(TOKEN).build()
+    for name, callback in COMMANDS.items():
+        application.add_handler(CommandHandler(name, callback, filters=AUTHORIZED))
+    application.add_handler(MessageHandler(AUTHORIZED & filters.COMMAND, unknown_command))
+    application.add_handler(MessageHandler(AUTHORIZED & filters.Regex(URL_RE), url))
+    application.add_handler(MessageHandler(AUTHORIZED & filters.TEXT, text))
+    application.add_handler(MessageHandler(AUTHORIZED & filters.PHOTO, image))
+    application.add_handler(MessageHandler(UNAUTHORIZED, refuse))
+    application.add_error_handler(error)
+    application.run_polling()
 
 
 if __name__ == '__main__':

@@ -2,6 +2,6 @@
 
 sudo systemctl stop openwebrx && sudo systemctl disable openwebrx
 
-current_path=$(pwd)
+current_path=$(dirname "$(readlink -f "$0")")
 
 sudo aplay -Dhw:0,0 -q "$current_path/Sound/start.wav"

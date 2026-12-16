@@ -1,0 +1,11 @@
+# Secrets (copy app/config/config.example.ini to app/config/config.ini)
+app/config/config.ini
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Runtime outputs
+app/web_print/test.png
+app/telegram_bot/file.jpg

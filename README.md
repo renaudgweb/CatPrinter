@@ -3,64 +3,115 @@
 </p>
 
 # CatPrinter
-Driver, Telegram bot &amp; apps for the thermal "cat printer"
+Driver, Telegram bot &amp; apps for the thermal "cat printer" (GT01, Bluetooth Low Energy).
+
+- `print_server.py`: BLE driver + HTTP API on `localhost:5000` + raw PostScript printer on `localhost:9100`.
+- `app/telegram_bot/bot.py`: Telegram bot printing messages, pictures, web pages, weather, QR codes, paper wallets...
+- `app/monitor/cat_monitor.py`: printer alerts on Telegram (no paper, cover open, low battery, too hot,
+  print server unreachable), with reminders while the problem lasts and a message once it is solved.
 
 
-## Install script:
+## Install
 
-### Before start:
-**You need API keys from : Telegram Bot, OpenWeather and OpenAI**
+Raspberry Pi OS / Debian (Bookworm or newer, Python ≥ 3.11) with Bluetooth.
 
-> `sudo chmod +x install.sh && sudo ./install.sh`
+**You need API keys from: Telegram Bot, OpenWeather and OpenAI** (only the Telegram token is mandatory).
 
-Choose the Default install : [D] for normal installation
+> `sudo ./install.sh`
 
-After, you can choose the Web install : [W] for the PHP web log file
-(installed in /var/www/html/catlog/index.php)
+- **[D]efault**: system packages, Python virtualenv (`.venv`), configuration (`app/config/config.ini`)
+  and 3 systemd services started at boot: `catprinter-server`, `catprinter-bot`, `catprinter-monitor`.
+- **[W]eb**: Apache + PHP page showing the services logs (`http://<pi-address>/catlog/`).
+- **[S]tart**: my personal use case (root cron running `start_catprinterbot.sh`).
 
-(Start install or [S] is for my personal use case)
+`wkhtmltopdf` (web pages printing) and `weather-util` (`/weather`) are optional: Debian 13 no longer ships `wkhtmltopdf`.
 
-Reboot after the execution of this script
+Services:
 
-> `sudo reboot`
+> `systemctl status catprinter-server catprinter-bot catprinter-monitor`
 
-
----
-You can, if you have Nextcloud Talk app, add a *channel_id* to have a monitoring bot for the status of the catprinter, to be specified in the configuration files.
-For this, opens the discussion where you want your bot to send you notifications via the Nextcloud Talk web application.
-Retrieve the channel ID at the end of the discussion URL.
-For example, in the following link:
-
-> https://your-nextcloud-instance/index.php/call/ybz3dgu#/
-
-The channel ID is: *ybz3dgu*
-
----
-Be sure to replace the fonts with your own in the code, the fonts must be in the root folder. Like "Lucida_Console_Regular.ttf".
+> `journalctl -u catprinter-bot -f`
 
 
-## HTML to image:
+## Configuration
+
+`app/config/config.ini` (see `app/config/config.example.ini`, never committed). After a change:
+
+> `sudo systemctl restart catprinter-bot catprinter-monitor`
+
+- `ALLOWED_USER_IDS`: comma separated Telegram user ids allowed to use the bot. **Empty = nobody.**
+  Send any message to your bot: it answers with your id, add it to this list.
+- `ALERT_CHAT_IDS`: comma separated chat ids receiving the printer alerts, users or groups
+  (`/start` in a chat shows its id; add the bot to a group first). **Empty = the `ALLOWED_USER_IDS` users.**
+  Every recipient must have started a conversation with the bot. Check the setup with:
+
+  > `.venv/bin/python app/monitor/cat_monitor.py --test`
+- `OPENAI_CHAT_MODEL` / `OPENAI_IMAGE_MODEL`: models used by `/gpt` and `/dalle`.
+
+
+## Upgrade from a previous version (cron + config.php)
+
+```bash
+cp app/config/config.ini ~/config.ini.bak
+git checkout -- app/config && git pull
+cp ~/config.ini.bak app/config/config.ini
+```
+Then add the new settings of `config.example.ini` to `config.ini` (`ALLOWED_USER_IDS`, `ALERT_CHAT_IDS`,
+OpenAI models) and run `sudo ./install.sh` → **[D]efault** → keep the config:
+the old cron lines are replaced by the systemd services.
+Alerts no longer use Nextcloud Talk: `config.php` and any `[Nextcloud_Talk_api]` section can be deleted.
+
+
+## HTTP API (localhost:5000)
+
+Use `--form-string` for text: with `--form`, a text starting with `@` or `<` would be read from a file.
+
+Send image:
+> `curl -X POST -F image=@/home/your/path/catprinter/test.png -F feed=100 localhost:5000`
+
+Send text (`font` is a font file of the project folder, like `Peignot.ttf`):
+> `curl -X POST --form-string 'text=Lorem ipsum.' -F font=Peignot.ttf -F size=48 -F feed=100 localhost:5000`
+
+Feed paper (negative values retract it):
+> `curl -X POST -F feed=100 localhost:5000`
+
+Printer status:
+> `curl localhost:5000`
+
+Optional `energy` (1-65535, default 17500) sets the print darkness. Invalid values are refused with HTTP 400.
+
+HTML to image:
 > `wkhtmltoimage --width 384 https://example.com /home/your/path/catprinter/test.png`
 
 > `wkhtmltoimage --width 384 --height 500 https://example.com /home/your/path/catprinter/test.png`
 
-## Send image:
-> `curl --location -X POST --form 'image=@/home/your/path/catprinter/test.png' --form 'feed="100"' 'localhost:5000'`
 
-## Send text:
-> `curl --location -X POST --form 'text="Lorem ipsum."' --form 'font="Peignot.ttf"' --form 'size="48"' --form 'feed="100"' 'localhost:5000'`
+## Telegram bot
 
-## Feed paper:
-> `curl --location --request POST --form 'feed="100"' 'localhost:5000'`
----
-You can use in Telegram app the following commands:
+Send a message, a picture or a web page URL to print it. `/help` lists the commands:
+`/feed`, `/qr <text>`, `/meteo <city>`, `/weather <ICAO>`, `/geo <lat> <lon>`, `/iss`, `/crypto`,
+`/btc`, `/eth` (paper wallets), `/gpt <prompt>`, `/dalle <prompt>`, `/reboot`, `/shutdown`.
 
-> `\feed` (to roll out paper)
+`/reboot` and `/shutdown` need passwordless `sudo` for the user running the services.
 
-> `\reboot` (to reboot the system)
+Paper wallets are generated in memory and never written to disk. The Bitcoin private key is printed
+in WIF format (importable in Electrum, Bitcoin Core, Sparrow...).
 
-> `\shutdown` (to shutdown the system)
----
+
+## Other tools
+
+- `app/message/message_cli.sh`, `app/web_print/web.sh`: interactive (whiptail) message / web page printing.
+- `app/stream_data/std_in.py`, `app/stream_data/serial_usb.py`: print standard input / a USB serial port line by line.
+- `app/meteo+/app.sh`: print `acars.txt`.
+
+Run Python tools with the project virtualenv: `.venv/bin/python app/stream_data/std_in.py file.txt`.
+
+
+## Tests
+
+> `.venv/bin/python -m unittest discover tests -v`
+
+
 ### Credits
 [amber-sixel gb01print](https://github.com/amber-sixel/gb01print)
 

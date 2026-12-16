@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-
+"""Print every line received on a USB serial port."""
 import sys
-import os
-import serial
 from time import sleep
 
-ser = serial.Serial('/dev/ttyACM0', 9600)
+import requests
+import serial
 
 
 def main():
+  ser = serial.Serial('/dev/ttyACM0', 9600)
   while True:
     data = ser.readline()
     if data:
-      data = data.decode('ascii')
-      # data = data.replace("\n", "")
+      data = data.decode('ascii', errors='replace')
       sleep(0.5)
       print(data)
-      os.system(f"curl --location -X POST --form 'text=\"{data}\"' --form 'size=\"18\"' 'localhost:5000'")
+      requests.post('http://localhost:5000', data={'text': data, 'size': '18'}, timeout=60)
 
 
 if __name__ == '__main__':
@@ -24,7 +23,4 @@ if __name__ == '__main__':
         main()
     except KeyboardInterrupt:
         print(' -> Interrupted')
-        try:
-            sys.exit(0)
-        except SystemExit:
-            os._exit(0)
+        sys.exit(0)

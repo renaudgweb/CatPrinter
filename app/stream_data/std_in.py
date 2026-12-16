@@ -10,26 +10,19 @@
 ## Interactive mode (keyboard input) :
 # python3 std_in.py
 ## The script waits for you to type a line on the keyboard, then it will
-## send it as a POST after Enter. If you want to quit, use Ctrl+C.
+## send it as a POST after Enter. If you want to quit, use Ctrl+C (or Ctrl+D).
 
-
-# from sys import stdin
-#
-# my_input2 = stdin.readline()
-# print("Input = {}".format(my_input2))
-
-import sys
 import fileinput
-import os
+import sys
 from time import sleep
 
+import requests
+
 try:
-    while True:
-        for line in fileinput.input():
-            # line = line.replace("\n", "")
-            sleep(0.5)
-            print(line)
-            os.system(f"curl --location -X POST --form 'text=\"{line}\"' --form 'size=\"18\"' 'localhost:5000'")
+    for line in fileinput.input():
+        sleep(0.5)
+        print(line)
+        requests.post('http://localhost:5000', data={'text': line, 'size': '18'}, timeout=60)
 except KeyboardInterrupt:
     print(" -> Interrupted")
     sys.exit(0)

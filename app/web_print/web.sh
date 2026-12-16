@@ -1,14 +1,21 @@
 #!/bin/bash
 
-source ../config/config.sh
+cd "$(dirname "$0")" || exit 1
 
-URL=$(whiptail --title "Cat Printer Web Print" --inputbox "Bonjour et bienvenue, veuillez entrer une URL: " 10 60 3>&1 1>&2 2>&3)
+URL=$(whiptail --title "Cat Printer Web Print" --inputbox "Bonjour et bienvenue, veuillez entrer une URL: " 10 60 3>&1 1>&2 2>&3) || { echo "Message annulé."; exit 0; }
 
-wkhtmltoimage --width 384 $URL "${HOME_PATH}/app/web_print/test.png"
+case "$URL" in
+    http://*|https://*) ;;
+    *) echo "URL invalide (http:// ou https:// attendu)."; exit 1;;
+esac
 
-exitstatus=$?
-if [ $exitstatus = 0 ]; then
-    curl --location -X POST --form "image=@${HOME_PATH}/app/web_print/test.png" --form 'feed="100"' 'localhost:5000'
+rm -f test.png
+# wkhtmltoimage often exits with 1 on minor load errors while still rendering the page
+wkhtmltoimage --quiet --width 384 --disable-local-file-access "$URL" test.png
+
+if [ -s test.png ]; then
+    curl --location -X POST --form "image=@test.png" --form 'feed=100' 'localhost:5000'
 else
-    echo "Message annulé."
+    echo "Impossible d'afficher la page."
+    exit 1
 fi

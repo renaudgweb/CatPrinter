@@ -1,40 +1,36 @@
 #!/usr/bin/env python3
 # based on https://github.com/amber-sixel/PythonCatPrinter.git
-# can be used as a raw postscript printer (a4, one page only) on port 9100
+# can be used as a raw postscript printer (a4, one page only) on localhost:9100 (needs ghostscript)
 #
-# status : curl --location --request GET 'localhost:5000'
+# status : curl localhost:5000
 #
-# curl --location --request POST 'localhost:5000' \
-# --form 'image=@"/image.jpg"' \  #optional
-# --form 'text="hello world"' \  #optional
-# --form 'size="48"' \  #optional
-# --form 'font="comic.ttf"'  #optional
-# --form 'feed="100"'  #optional
-# --form 'energy="12000"'  #optional
+# curl -X POST localhost:5000 \
+#   -F image=@/image.jpg \           # optional
+#   --form-string text="hello" \     # optional
+#   -F size=48 \                     # optional (text size, default 20)
+#   -F font=Peignot.ttf \            # optional (a font file of this folder)
+#   -F feed=100 \                    # optional (negative = retract)
+#   -F energy=12000                  # optional (1-65535, default 17500)
 import asyncio
-import platform
-import time
-import os
-import tempfile
-import sys
+import queue
+import re
+import threading
 import traceback
-
-from bleak import BleakClient, BleakScanner
-from bleak.exc import BleakError
-import select
-
-import socket
 from io import BytesIO
+from pathlib import Path
+
 import PIL.Image
+import PIL.ImageChops
 import PIL.ImageDraw
 import PIL.ImageFont
-import PIL.ImageChops
-import re
+from bleak import BleakClient, BleakScanner
+from flask import Flask, abort, jsonify, request
 
-from flask import Flask, request, jsonify
-import threading
+BASE_DIR = Path(__file__).resolve().parent  # fonts live here
+DEFAULT_FONT = "Lucida_Console_Regular.ttf"
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 
 # CRC8 table extracted from APK, pretty standard though
 crc8_table = [
@@ -97,6 +93,7 @@ PrintLattice = [ 0xAA, 0x55, 0x17, 0x38, 0x44, 0x5F, 0x5F, 0x5F, 0x44, 0x38, 0x2
 FinishLattice = [ 0xAA, 0x55, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x17 ]
 XOff = ( 0x51, 0x78, 0xAE, 0x01, 0x01, 0x00, 0x10, 0x70, 0xFF )
 XOn = ( 0x51, 0x78, 0xAE, 0x01, 0x01, 0x00, 0x00, 0x00, 0xFF )
+StatusRequest = formatMessage(GetDevState, [0x00]) + formatMessage(ControlLattice, FinishLattice)
 
 PrinterWidth = 384
 #ImgPrintSpeed = [ 0x23 ]
@@ -106,7 +103,9 @@ ImgPrintSpeed = [ 0x19 ]
 BlankSpeed = [ 0x05 ]
 
 PacketLength = 100   # This is the first value I tried; it might be too low
+StatusInterval = 5   # seconds between two printer status requests
 
+PrinterName = "GT01"
 PrinterCharacteristic = "0000AE01-0000-1000-8000-00805F9B34FB"
 NotifyCharacteristic = "0000AE02-0000-1000-8000-00805F9B34FB"
 device = None
@@ -116,22 +115,18 @@ transmit = True
 ready = False
 status = {}
 
-def detect_printer(detected, advertisement_data):
-    global device
-    # This isn't necessarily a great way to detect the printer.
-    # It's the way the app does it, but the app has an actual UI where you can pick your device from a list.
-    # Ideally this function would filter for known characteristics, but I don't know how hard that would be or what
-    # kinds of problems it could cause. For now, I just want to get my printer working.
-    if detected.name == 'GT01':
-        device = detected
+# Print jobs (bytes), filled by the HTTP and postscript servers, emptied by the BLE sender.
+print_queue = queue.Queue()
+
+# Mode "1" image bytes (8 px per byte, leftmost pixel = MSB, 1 = white) -> printer bytes
+# (leftmost pixel = LSB, 1 = black): invert then reverse the bits of each byte.
+PackTable = bytes(int(f"{~b & 0xFF:08b}"[::-1], 2) for b in range(256))
 
 
 def notification_handler(sender, data):
     global transmit
     global status
     global ready
-    print("received notification...")
-    print("{0}: [ {1} ]".format(sender, " ".join("{:02X}".format(x) for x in data)))
     if tuple(data) == XOff:
         print("Pausing transmission.")
         transmit = False
@@ -140,18 +135,17 @@ def notification_handler(sender, data):
         print("Resuming transmission.")
         transmit = True
         return
-    if data[2] == GetDevState:
-        print("printer status byte: {:08b}".format(data[6]))
-        status = {
-            "no_paper": True if data[6] & 0b00000001 else False,
-            "cover_open": True if data[6] & 0b00000010 else False,
-            "over_temp": True if data[6] & 0b00000100 else False,
-            "battery_low": True if data[6] & 0b00001000 else False,
+    if len(data) > 6 and data[2] == GetDevState:
+        new_status = {
+            "no_paper": bool(data[6] & 0b00000001),
+            "cover_open": bool(data[6] & 0b00000010),
+            "over_temp": bool(data[6] & 0b00000100),
+            "battery_low": bool(data[6] & 0b00001000),
         }
-        if data[6] == 0b00000000:
-            ready = True
-        else:
-            ready = False
+        if new_status != status:
+            print("printer status byte: {:08b}".format(data[6]))
+        status = new_status
+        ready = data[6] == 0b00000000
         # xxxxxxx1 no_paper ("No paper.")
         # xxxxxx10 paper_positions_open ("Warehouse.")
         # xxxxx100 too_hot ("Too hot, please let me take a break.")
@@ -159,58 +153,55 @@ def notification_handler(sender, data):
         # I don't know if multiple status bits can be on at once, but if they are, then iPrint won't detect them.
         # In any case, I think the low battery flag is the only one the GB01 uses.
         return
+    print("received notification: [ {} ]".format(" ".join("{:02X}".format(x) for x in data)))
+
+
+async def send_jobs(client):
+    """Send queued jobs to a connected printer, forever (returns only by raising)."""
+    loop = asyncio.get_running_loop()
+    last_status = 0.0
+    while True:
+        while not ready:
+            await client.write_gatt_char(PrinterCharacteristic, StatusRequest, response=False)
+            await asyncio.sleep(0.5)
+        if loop.time() - last_status >= StatusInterval:
+            await client.write_gatt_char(PrinterCharacteristic, StatusRequest, response=False)
+            last_status = loop.time()
+        try:
+            data = print_queue.get_nowait()
+        except queue.Empty:
+            await asyncio.sleep(0.1)
+            continue
+        print(f"sending job to printer ({len(data)} bytes)")
+        # Cut the command stream up into pieces small enough for the printer to handle
+        for i in range(0, len(data), PacketLength):
+            while not transmit and client.is_connected:
+                # Pause transmission per printer request.
+                # Note: doing it this way does not appear to actually work.
+                await asyncio.sleep(0.01)
+            await client.write_gatt_char(PrinterCharacteristic, bytes(data[i:i + PacketLength]), response=False)
+            await asyncio.sleep(0.002)
 
 
 async def connect_and_send():
-    while 1:
+    global device, ready
+    while True:
         try:
-            global image_queue
             print("connecting printer...")
-            global transmit
-            global ready
-            scanner = BleakScanner()
-            scanner.register_detection_callback(detect_printer)
-            await scanner.start()
-            for x in range(50):
-                await asyncio.sleep(0.1)
-                if device:
-                    break
-            await scanner.stop()
-
-            if not device:
-                raise BleakError(f"No device named GT01 could be found.")
-
+            device = await BleakScanner.find_device_by_name(PrinterName, timeout=5)
+            if device is None:
+                print(f"No device named {PrinterName} could be found.")
+                continue
             async with BleakClient(device) as client:
-                try:
-                    # Set up callback to handle messages from the printer
-                    await client.start_notify(NotifyCharacteristic, notification_handler)
-                    print("printer ready !")
-                    while 1:
-                        try:
-                            while(ready == False):
-                                print(formatMessage(GetDevState, [0x00]) + formatMessage(ControlLattice, FinishLattice))
-                                await client.write_gatt_char(PrinterCharacteristic, formatMessage(GetDevState, [0x00]) + formatMessage(ControlLattice, FinishLattice))
-                                await asyncio.sleep(0.5)
-                            data = image_queue.pop(0)
-                            while(data):
-                                print("sending to printer")
-                                # Cut the command stream up into pieces small enough for the printer to handle
-                                await client.write_gatt_char(PrinterCharacteristic, bytes(data[:PacketLength]))
-                                data = data[PacketLength:]
-                                while not transmit and data:
-                                    # Pause transmission per printer request.
-                                    # Note: doing it this way does not appear to actually work.
-                                    await asyncio.sleep(0)
-                                await asyncio.sleep(0.002)
-                            await asyncio.sleep(0.01)
-                        except IndexError:
-                            await asyncio.sleep(0)
-                except:
-                    ready = False
-                    traceback.print_exc(file=sys.stdout)
-        except:
-            ready = False
-            traceback.print_exc(file=sys.stdout)
+                # Set up callback to handle messages from the printer
+                await client.start_notify(NotifyCharacteristic, notification_handler)
+                print("printer ready !")
+                await send_jobs(client)
+        except Exception:
+            traceback.print_exc()
+        ready = False
+        await asyncio.sleep(5)
+
 
 def drawTestPattern(image_data, feed_amount=0, energy=0x2EE0):
         cmdqueue = []
@@ -221,23 +212,20 @@ def drawTestPattern(image_data, feed_amount=0, energy=0x2EE0):
         # start and/or set up the lattice, whatever that is
         cmdqueue += formatMessage(ControlLattice, PrintLattice)
         # Set energy used to a moderate level
-        cmdqueue += formatMessage(SetEnergy, [energy.to_bytes(2, 'little')[0], energy.to_bytes(2, 'little')[1]])
+        cmdqueue += formatMessage(SetEnergy, list(energy.to_bytes(2, 'little')))
         # Set mode to image mode
         cmdqueue += formatMessage(DrawingMode, [0])
         # not entirely sure what this does
         cmdqueue += formatMessage(OtherFeedPaper, ImgPrintSpeed)
         if image_data:
-            if type(image_data) != PIL.Image.Image: # skip if we already have PIL image
-                image_data = BytesIO(image_data)
-                image = PIL.Image.open(image_data)
-                try:
-                    new_image = PIL.Image.new("RGBA", image.size, "WHITE") # remove transparency and replace with white
-                    new_image.paste(image, (0, 0), image)
-                    image = new_image
-                except:
-                    pass
-            else:
+            if isinstance(image_data, PIL.Image.Image):
                 image = image_data
+            else:
+                image = PIL.Image.open(BytesIO(image_data)).convert("RGBA")
+                # remove transparency and replace with white
+                background = PIL.Image.new("RGBA", image.size, "WHITE")
+                background.alpha_composite(image)
+                image = background
             if image.width > PrinterWidth:
                 # image is wider than printer resolution; scale it down proportionately
                 height = int(image.height * (PrinterWidth / image.width))
@@ -250,30 +238,18 @@ def drawTestPattern(image_data, feed_amount=0, energy=0x2EE0):
                 padded_image.paste(image)
                 image = padded_image
             image = image.rotate(180) #print it so it looks right when spewing out of the mouth
-            for y in range(0, image.height):
-                bmp = []
-                bit = 0
-                # pack image data into 8 pixels per byte
-                for x in range(0, image.width):
-                    if bit % 8 == 0:
-                        bmp += [0x00]
-                    bmp[int(bit / 8)] >>= 1
-                    if not image.getpixel((x, y)):
-                        bmp[int(bit / 8)] |= 0x80
-                    else:
-                        bmp[int(bit / 8)] |= 0
-
-                    bit += 1
-
-                cmdqueue += formatMessage(DrawBitmap, bmp)
+            # pack image data into 8 pixels per byte, one DrawBitmap message per line
+            bitmap = image.tobytes().translate(PackTable)
+            row = PrinterWidth // 8
+            for y in range(0, len(bitmap), row):
+                cmdqueue += formatMessage(DrawBitmap, list(bitmap[y:y + row]))
 
         # Feed extra paper for image to be visible
         cmdqueue += formatMessage(OtherFeedPaper, BlankSpeed)
         if feed_amount > 0:
-            cmdqueue += formatMessage(FeedPaper, [feed_amount.to_bytes(2, 'little')[0], feed_amount.to_bytes(2, 'little')[1]])
+            cmdqueue += formatMessage(FeedPaper, list(feed_amount.to_bytes(2, 'little')))
         else:
-            feed_amount = abs(feed_amount)
-            cmdqueue += formatMessage(RetractPaper, [feed_amount.to_bytes(2, 'little')[0], feed_amount.to_bytes(2, 'little')[1]])
+            cmdqueue += formatMessage(RetractPaper, list(abs(feed_amount).to_bytes(2, 'little')))
 
         # iPrint sends another GetDevState request at this point, but we're not staying long enough for an answer
 
@@ -282,92 +258,74 @@ def drawTestPattern(image_data, feed_amount=0, energy=0x2EE0):
 
         return cmdqueue
 
-image_queue=[]
 
-#image_queue.append(drawTestPattern(sticker.file_id))
-
-
-
-loop = asyncio.get_event_loop()
-
-
-
-async def handle_client(client):
-    global image_queue
-    print("client connected")
-    loop = asyncio.get_event_loop()
-    client.settimeout(2)
-    ps = b''
-    while True:
-        try:
-            ready_to_read, ready_to_write, in_error = \
-                select.select([client,], [client,], [], 5)
-        except select.error:
-            client.shutdown(2)    # 0 = done receiving, 1 = done sending, 2 = both
-            client.close()
-            # connection error event here, maybe reconnect
-            print('connection closed')
-            break
-        new_data = await loop.sock_recv(client, 1024)
-        if b"%!PS" in new_data:
-            new_data = b"%!PS" + new_data.split(b"%!PS")[-1]
-        ps += new_data
-        if new_data:
-            print("received some bytes on the socket")
-        else:
-            client.shutdown(2)
-            client.close()
-            print('empty receive')
-            break
+def render_postscript(ps):
+    """Turn a raw postscript job (as sent by CUPS) into a print job. Needs ghostscript."""
+    start = ps.find(b"%!PS")
+    if start > 0:
+        ps = ps[start:]  # drop PJL header
     if b"%%BoundingBox" not in ps:
         ps = ps.replace(b"\n", b"\n%%BoundingBox: 0 0 595 842\n",1) # hack in bounding box if not found
     ps = re.sub(b"\x1b.*?\x0a", b"", ps)
     ps = re.sub(b"@PJL.*?\x0a", b"", ps)
     ps = re.sub(b"\x1b.*?$", b"", ps)
-    print("adding job to queue")
-    # try:
-    image_queue.append(drawTestPattern(ps))
-    # except:
-    #     pass
+    return drawTestPattern(ps)
+
+
+async def handle_client(reader, writer):
+    print("postscript client connected")
+    try:
+        ps = await asyncio.wait_for(reader.read(), timeout=60)  # until the client closes
+    except TimeoutError:
+        print("postscript client timed out")
+        return
+    finally:
+        writer.close()
+    try:
+        job = await asyncio.to_thread(render_postscript, ps)
+    except Exception:
+        traceback.print_exc()
+        return
+    print("adding postscript job to queue")
+    print_queue.put(job)
 
 
 async def run_server():
-    print("server starting")
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.bind(('localhost', 9100))
-    server.listen(8)
-    server.setblocking(False)
+    server = await asyncio.start_server(handle_client, "localhost", 9100)
+    print("postscript server ready on localhost:9100")
+    async with server:
+        await server.serve_forever()
 
-    loop = asyncio.get_event_loop()
-    print("server ready !")
-    while True:
-        client, _ = await loop.sock_accept(server)
-        loop.create_task(handle_client(client))
-
-async def get_status():
-    global image_queue
-    while 1:
-        await asyncio.sleep(5)
-        print("\ngetting status...")
-        image_queue.append(formatMessage(GetDevState, [0x00]) + formatMessage(ControlLattice, FinishLattice))
 
 async def main():
-    # Schedule three calls *concurrently*:
-    L = await asyncio.gather(
+    await asyncio.gather(
         run_server(),
         connect_and_send(),
-        get_status()
     )
 
-def get_wrapped_text(text: str, font: PIL.ImageFont.ImageFont,
-                     line_length: int):
+
+def get_wrapped_text(text: str, font: PIL.ImageFont.FreeTypeFont, line_length: int):
         lines = ['']
         for word in text.split():
             line = f'{lines[-1]} {word}'.strip()
             if font.getlength(line) <= line_length:
                 lines[-1] = line
-            else:
-                lines.append(word)
+                continue
+            if lines[-1]:
+                lines.append('')
+            # hard-break words wider than the paper (URLs, keys...)
+            while font.getlength(word) > line_length:
+                lo, hi = 1, len(word) - 1  # longest prefix that fits
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if font.getlength(word[:mid]) <= line_length:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                lines[-1] = word[:lo]
+                lines.append('')
+                word = word[lo:]
+            lines[-1] = word
         return '\n'.join(lines)
 
 def trim(im):
@@ -378,55 +336,69 @@ def trim(im):
     if bbox:
         return im.crop((bbox[0],bbox[1],bbox[2],bbox[3]+10)) # don't cut off the end of the image
 
-def create_text(text, font_name="Lucida_Console_Regular.ttf", font_size=12):
-    img = PIL.Image.new('RGB', (PrinterWidth, 5000), color = (255, 255, 255))
+def create_text(text, font_name=str(BASE_DIR / DEFAULT_FONT), font_size=12):
     font = PIL.ImageFont.truetype(font_name, font_size)
-
-    d = PIL.ImageDraw.Draw(img)
-    lines = []
-    for line in text.splitlines():
-        lines.append(get_wrapped_text(line, font, PrinterWidth))
-    lines = "\n".join(lines)
-    d.text((0,0), lines, fill=(0,0,0), font=font)
+    lines = "\n".join(get_wrapped_text(line, font, PrinterWidth) for line in text.splitlines())
+    height = PIL.ImageDraw.Draw(PIL.Image.new('RGB', (1, 1))).multiline_textbbox((0, 0), lines, font=font)[3]
+    img = PIL.Image.new('RGB', (PrinterWidth, height + 10), color = (255, 255, 255))
+    PIL.ImageDraw.Draw(img).text((0,0), lines, fill=(0,0,0), font=font)
     return trim(img)
+
+
+def form_int(name, default, low, high):
+    value = request.form.get(name, "").strip()
+    if not value:
+        return default
+    try:
+        number = int(value)
+    except ValueError:
+        abort(400, f"{name} must be an integer")
+    if not low <= number <= high:
+        abort(400, f"{name} must be between {low} and {high}")
+    return number
+
+
+def resolve_font(name):
+    """Only font files of this folder, whatever the client sends."""
+    path = BASE_DIR / Path(name).name
+    if path.suffix.lower() not in (".ttf", ".otf") or not path.is_file():
+        abort(400, f"unknown font: {name}")
+    return str(path)
+
+
+@app.errorhandler(400)
+def bad_request(error):
+    return f"{error.description}\n", 400
 
 
 @app.route("/", methods=['GET', 'POST'])
 def http_server_upload():
-    global image_queue, ready, device, status
-    if request.method == 'POST':
-        if 'energy' in request.form:
-            energy =  int(request.form['energy'])
-        else:
-            energy = 17500
-        if 'feed' in request.form:
-            feed = int(request.form['feed']) # feed amount
-        else:
-            feed = 0
-        if 'image' in request.files:
-            f = request.files['image']
-            image_queue.append(drawTestPattern(f.read(), 0, energy))
-        if 'text' in request.form:
-            image_queue.append(drawTestPattern(
-                create_text(
-                    request.form['text'],
-                    request.form["font"] if "font" in request.form else "Lucida_Console_Regular.ttf",
-                    int(request.form["size"]) if "size" in request.form else 20
-
-                ), 0, energy
-            ))
-        image_queue.append(drawTestPattern(None, feed)) # just feed
-
-        return "Sent to printer queue\n"
     if request.method == 'GET':
         return jsonify({
             "transmit": transmit,
             "ready": ready,
-            "address": device.address,
+            "address": device.address if device else None,
             "status": status
         })
 
+    energy = form_int("energy", 17500, 1, 0xFFFF)
+    feed = form_int("feed", 0, -0xFFFF, 0xFFFF)  # feed amount
+    jobs = []  # build everything first: a bad request queues nothing
+    if 'image' in request.files:
+        try:
+            jobs.append(drawTestPattern(request.files['image'].read(), 0, energy))
+        except (OSError, ValueError, PIL.Image.DecompressionBombError) as e:
+            abort(400, f"invalid image: {e}")
+    if 'text' in request.form:
+        font = resolve_font(request.form.get("font") or DEFAULT_FONT)
+        size = form_int("size", 20, 1, 1000)
+        jobs.append(drawTestPattern(create_text(request.form['text'], font, size), 0, energy))
+    jobs.append(drawTestPattern(None, feed)) # just feed
+    for job in jobs:
+        print_queue.put(job)
+    return "Sent to printer queue\n"
 
-threading.Thread(target=app.run).start()
 
-asyncio.run(main())
+if __name__ == "__main__":
+    threading.Thread(target=app.run, daemon=True).start()
+    asyncio.run(main())
