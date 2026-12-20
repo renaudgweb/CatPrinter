@@ -92,12 +92,12 @@ HTML to image:
 ## Telegram bot
 
 Send a message, a picture or a web page URL to print it. `/help` lists the commands:
-`/feed`, `/fonts`, `/font <name> [text]`, `/banner <text>`, `/qr <text>`, `/meteo <city>`, `/weather <ICAO>`, `/geo <lat> <lon>`, `/iss`, `/crypto`,
+`/feed`, `/fonts`, `/font <number> [text]`, `/banner <text>`, `/qr <text>`, `/meteo <city>`, `/weather <ICAO>`, `/geo <lat> <lon>`, `/iss`, `/crypto`,
 `/btc`, `/eth` (paper wallets), `/gpt <prompt>`, `/dalle <prompt>`, `/reboot`, `/shutdown`.
 
-`/fonts` sends a sheet of every font (nothing is printed). `/font <name>` (any part of the file name, like
-`murmure`) sets the font of your messages and banners, kept across restarts in `app/config/bot_data.pickle`;
-`/font <name> <text>` prints once with it. `/banner <text>` prints the text as big as the paper allows.
+`/fonts` sends a numbered sheet of every font (nothing is printed). `/font <number>` sets the font of your
+messages and banners, kept across restarts in `app/config/bot_data.pickle`; `/font <number> <text>` prints
+once with it. `/banner <text>` prints the text as big as the paper allows.
 
 `/reboot` and `/shutdown` need passwordless `sudo` for the user running the services.
 

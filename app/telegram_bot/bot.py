@@ -94,28 +94,39 @@ def play_sound(name):
         logger.warning("Cannot play sound %s: %s", name, e)
 
 
-def find_fonts(name):
-    """Font files whose name contains `name`, case ignored; an exact name wins."""
-    name = name.lower()
-    fonts = sorted((p.name for p in FONT_DIR.glob("*.ttf")), key=str.lower)
-    exact = [f for f in fonts if name in (f.lower(), Path(f).stem.lower())]
-    return exact or [f for f in fonts if name in f.lower()]
+def font_files():
+    """Font file names in /fonts order: a font's number is its position + 1."""
+    return sorted((p.name for p in FONT_DIR.glob("*.ttf")), key=str.lower)
+
+
+def pick_font(number):
+    """Font file name of a /fonts number ("1", "2"...), None if there is no such font."""
+    fonts = font_files()
+    return fonts[int(number) - 1] if number.isdecimal() and 1 <= int(number) <= len(fonts) else None
+
+
+def font_label(name):
+    """'8. le-murmure': what /fonts and /font show."""
+    fonts = font_files()
+    stem = Path(name).stem
+    return f"{fonts.index(name) + 1}. {stem}" if name in fonts else stem
 
 
 def font_sheet():
     """PNG of every font writing FONT_SAMPLE, at the paper width."""
-    label = ImageFont.truetype(str(FONT_DIR / "Lucida_Console_Regular.ttf"), 14)
+    label = ImageFont.truetype(str(FONT_DIR / "Lucida_Console_Regular.ttf"), 16)
     measure = ImageDraw.Draw(Image.new("L", (1, 1)))
     rows = []
-    for path in sorted(FONT_DIR.glob("*.ttf"), key=lambda p: p.name.lower()):
-        font = ImageFont.truetype(str(path), 24)
-        rows.append((path.stem, font, measure.multiline_textbbox((0, 0), FONT_SAMPLE, font=font)[3] + 34))
+    for number, name in enumerate(font_files(), 1):
+        font = ImageFont.truetype(str(FONT_DIR / name), 24)
+        height = measure.multiline_textbbox((0, 0), FONT_SAMPLE, font=font)[3] + 34
+        rows.append((f"{number}. {Path(name).stem}", font, height))
     sheet = Image.new("L", (PAPER_WIDTH, sum(height for *_, height in rows)), 255)
     draw = ImageDraw.Draw(sheet)
     y = 0
-    for stem, font, height in rows:
+    for title, font, height in rows:
         draw.line((0, y, PAPER_WIDTH, y), fill=0)
-        draw.text((2, y + 4), stem, font=label, fill=0)
+        draw.text((2, y + 4), title, font=label, fill=0)
         draw.multiline_text((2, y + 24), FONT_SAMPLE, font=font, fill=0)
         y += height
     png = BytesIO()
@@ -336,7 +347,7 @@ async def help_command(update, context):
     play_sound("help")
     await update.message.reply_text(
         '📃️ Write me a message.\n\n'
-        '🔤 /fonts - to see the fonts, /font [name] - to pick one.\n\n'
+        '🔤 /fonts - to see the fonts, /font [number] - to pick one.\n\n'
         '🪧 /banner [text] - to print it as big as possible.\n\n'
         '🖼️ 📷️ Send me a picture.\n\n'
         '💻️ Send me an URL to print web page.\n\n'
@@ -397,7 +408,7 @@ async def text(update, context):
 async def fonts(update, context):
     sheet = await asyncio.to_thread(font_sheet)
     # a document keeps every pixel: Telegram shrinks a tall photo until it is unreadable
-    await update.message.reply_document(sheet, filename="fonts.png", caption="/font <name> to pick one")
+    await update.message.reply_document(sheet, filename="fonts.png", caption="/font <number> to pick one")
 
 
 async def font(update, context):
@@ -405,23 +416,19 @@ async def font(update, context):
     current = context.chat_data.get("font", MESSAGE_FONT)
     if not args:
         await update.message.reply_text(
-            f"🔤 Current font: {Path(current).stem}\n\n"
-            "/fonts - to see them all.\n"
-            "/font [name] - for your messages and banners.\n"
-            "/font [name] [text] - to print once with it."
+            f"🔤 Current font: {font_label(current)}\n\n"
+            "/fonts - to see them all, numbered.\n"
+            "/font [number] - for your messages and banners.\n"
+            "/font [number] [text] - to print once with it."
         )
         return
-    matches = find_fonts(args[0])
-    if len(matches) != 1:
-        names = ", ".join(Path(m).stem for m in matches)
-        await update.message.reply_text(
-            f"Several fonts match \"{args[0]}\": {names}" if matches else f"No font matches \"{args[0]}\": /fonts"
-        )
+    chosen = pick_font(args[0])
+    if chosen is None:
+        await update.message.reply_text(f"Pick a font number from 1 to {len(font_files())}: /fonts")
         return
-    chosen = matches[0]
     if len(args) == 1:
-        context.chat_data["font"] = chosen
-        await update.message.reply_text(f"🔤 Font set: {Path(chosen).stem} 😺️")
+        context.chat_data["font"] = chosen  # the file name: new fonts may shift the numbers
+        await update.message.reply_text(f"🔤 Font set: {font_label(chosen)} 😺️")
         return
     message = args[1]
     await run_job(

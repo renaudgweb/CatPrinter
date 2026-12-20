@@ -49,11 +49,18 @@ class ParsingTest(unittest.TestCase):
 
 
 class FontTest(unittest.TestCase):
-    def test_find_fonts(self):
-        self.assertEqual(bot.find_fonts("peignot"), ["Peignot.ttf"])
-        self.assertEqual(bot.find_fonts("MURMURE"), ["le-murmure.ttf"])
-        self.assertEqual(bot.find_fonts("outward"), ["outward-block.ttf", "outward-borders.ttf"])
-        self.assertEqual(bot.find_fonts("nope"), [])
+    def test_fonts_are_picked_by_number(self):
+        fonts = bot.font_files()
+        self.assertEqual(len(fonts), 28)
+        for number, name in enumerate(fonts, 1):
+            self.assertEqual(bot.pick_font(str(number)), name)
+        for wrong in ("0", str(len(fonts) + 1), "abc", "-1", "1.5", ""):
+            self.assertIsNone(bot.pick_font(wrong), wrong)
+
+    def test_font_label(self):
+        number = bot.font_files().index("le-murmure.ttf") + 1
+        self.assertEqual(bot.font_label("le-murmure.ttf"), f"{number}. le-murmure")
+        self.assertEqual(bot.font_label("gone.ttf"), "gone")
 
     def test_font_sheet_is_a_paper_wide_png(self):
         sheet = PIL.Image.open(io.BytesIO(bot.font_sheet()))
