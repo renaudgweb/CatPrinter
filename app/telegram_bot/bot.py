@@ -81,7 +81,7 @@ def play_sound(name):
     """Play Sound/<name>.wav without waiting for it."""
     try:
         subprocess.Popen(
-            ["aplay", "-D", "hw:0,0", "-c", "2", "-q", str(ROOT / "Sound" / f"{name}.wav")],
+            ["aplay", "-D", "plughw:Headphones", "-q", str(ROOT / "Sound" / f"{name}.wav")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
