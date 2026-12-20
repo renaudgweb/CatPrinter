@@ -12,6 +12,7 @@
 #   -F feed=100 \                    # optional (negative = retract)
 #   -F energy=12000                  # optional (1-65535, default 17500)
 import asyncio
+import logging
 import queue
 import re
 import threading
@@ -31,6 +32,8 @@ DEFAULT_FONT = "Lucida_Console_Regular.ttf"
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+# the monitor polls the status every 5 s: keep those requests out of the journal
+logging.getLogger("werkzeug").addFilter(lambda record: '"GET / ' not in record.getMessage())
 
 # CRC8 table extracted from APK, pretty standard though
 crc8_table = [
@@ -185,13 +188,17 @@ async def send_jobs(client):
 
 async def connect_and_send():
     global device, ready
+    searching = False  # log a missing printer once, not every 5 s
     while True:
         try:
-            print("connecting printer...")
             device = await BleakScanner.find_device_by_name(PrinterName, timeout=5)
             if device is None:
-                print(f"No device named {PrinterName} could be found.")
+                if not searching:
+                    print(f"No device named {PrinterName} could be found, still searching...")
+                searching = True
                 continue
+            searching = False
+            print("connecting printer...")
             async with BleakClient(device) as client:
                 # Set up callback to handle messages from the printer
                 await client.start_notify(NotifyCharacteristic, notification_handler)
