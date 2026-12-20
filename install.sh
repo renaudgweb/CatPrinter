@@ -85,15 +85,43 @@ write_config() {
         > "$config_file" )
 }
 
+# wkhtmltopdf (web pages printing): Debian 13 no longer ships it and the project is archived.
+# Fallback: its last upstream package, built for Debian 12 (bookworm), which also works on Debian 13.
+install_wkhtmltopdf() {
+    local version=0.12.6.1-3 arch sha deb
+    if command -v wkhtmltoimage > /dev/null; then
+        echo "wkhtmltopdf is already installed ✔️"
+        return
+    fi
+    if apt-cache show wkhtmltopdf > /dev/null 2>&1 && apt-get install -y wkhtmltopdf; then
+        return
+    fi
+    arch=$(dpkg --print-architecture)
+    case $arch in
+        arm64) sha=b6606157b27c13e044d0abbe670301f88de4e1782afca4f9c06a5817f3e03a9c;;
+        amd64) sha=98ba0d157b50d36f23bd0dedf4c0aa28c7b0c50fcdcdc54aa5b6bbba81a3941d;;
+        *) echo "⚠️ No wkhtmltopdf package for $arch: web pages printing won't work"; return;;
+    esac
+    deb=$(mktemp --suffix=.deb)
+    chmod 644 "$deb"  # readable by apt's _apt user
+    if curl -fsSL -o "$deb" "https://github.com/wkhtmltopdf/packaging/releases/download/$version/wkhtmltox_${version}.bookworm_$arch.deb" \
+        && echo "$sha  $deb" | sha256sum --check --quiet - \
+        && apt-get install -y "$deb"; then
+        echo "wkhtmltopdf $version is installed successfully ✔️"
+    else
+        echo "⚠️ wkhtmltopdf could not be installed: web pages printing won't work"
+    fi
+    rm -f "$deb"
+}
+
 default_install() {
     echo "Default Install..."
 
     apt-get update
     apt-get install -y python3 python3-venv alsa-utils curl ghostscript libopenjp2-7 bluez
-    # Optionnels : absents de certaines versions de Debian (wkhtmltopdf n'existe plus dans Debian 13)
-    for package in wkhtmltopdf weather-util; do
-        apt-get install -y "$package" || echo "⚠️ $package is not available: the related commands won't work"
-    done
+    # Optionnels : absents de certaines versions de Debian
+    apt-get install -y weather-util || echo "⚠️ weather-util is not available: /weather won't work"
+    install_wkhtmltopdf
     echo "APT packages are installed successfully ✔️"
 
     sudo -u "$run_user" python3 -m venv "$current_path/.venv"

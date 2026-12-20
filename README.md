@@ -24,7 +24,8 @@ Raspberry Pi OS / Debian (Bookworm or newer, Python ≥ 3.11) with Bluetooth.
 - **[W]eb**: Apache + PHP page showing the services logs (`http://<pi-address>/catlog/`).
 - **[S]tart**: my personal use case (root cron running `start_catprinterbot.sh`).
 
-`wkhtmltopdf` (web pages printing) and `weather-util` (`/weather`) are optional: Debian 13 no longer ships `wkhtmltopdf`.
+`wkhtmltopdf` (web pages printing) and `weather-util` (`/weather`) are optional. Debian 13 no longer ships
+`wkhtmltopdf`: `install.sh` then installs its last upstream package (arm64 / amd64, checksum verified).
 
 Services:
 
