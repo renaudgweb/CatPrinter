@@ -69,8 +69,11 @@ Use `--form-string` for text: with `--form`, a text starting with `@` or `<` wou
 Send image:
 > `curl -X POST -F image=@/home/your/path/catprinter/test.png -F feed=100 localhost:5000`
 
-Send text (`font` is a font file of the project folder, like `Peignot.ttf`):
+Send text (`font` is a font file of the `fonts/` folder, like `Peignot.ttf`):
 > `curl -X POST --form-string 'text=Lorem ipsum.' -F font=Peignot.ttf -F size=48 -F feed=100 localhost:5000`
+
+Banner: `size=fit` picks the biggest size at which the longest word still fits the paper:
+> `curl -X POST --form-string 'text=Joyeux anniversaire' -F font=le-murmure.ttf -F size=fit -F feed=100 localhost:5000`
 
 Feed paper (negative values retract it):
 > `curl -X POST -F feed=100 localhost:5000`
@@ -89,8 +92,12 @@ HTML to image:
 ## Telegram bot
 
 Send a message, a picture or a web page URL to print it. `/help` lists the commands:
-`/feed`, `/qr <text>`, `/meteo <city>`, `/weather <ICAO>`, `/geo <lat> <lon>`, `/iss`, `/crypto`,
+`/feed`, `/fonts`, `/font <name> [text]`, `/banner <text>`, `/qr <text>`, `/meteo <city>`, `/weather <ICAO>`, `/geo <lat> <lon>`, `/iss`, `/crypto`,
 `/btc`, `/eth` (paper wallets), `/gpt <prompt>`, `/dalle <prompt>`, `/reboot`, `/shutdown`.
+
+`/fonts` sends a sheet of every font (nothing is printed). `/font <name>` (any part of the file name, like
+`murmure`) sets the font of your messages and banners, kept across restarts in `app/config/bot_data.pickle`;
+`/font <name> <text>` prints once with it. `/banner <text>` prints the text as big as the paper allows.
 
 `/reboot` and `/shutdown` need passwordless `sudo` for the user running the services.
 

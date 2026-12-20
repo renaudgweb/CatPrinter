@@ -1,9 +1,11 @@
+import io
 import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import PIL.Image
 from telegram import Update
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app" / "telegram_bot"))
@@ -44,6 +46,20 @@ class ParsingTest(unittest.TestCase):
         self.assertEqual(bot.command_text(message("/qr a\nb")), "a\nb")
         self.assertEqual(bot.command_text(message("/qr@CatBot  hello")), "hello")
         self.assertEqual(bot.command_text(message("/qr")), "")
+
+
+class FontTest(unittest.TestCase):
+    def test_find_fonts(self):
+        self.assertEqual(bot.find_fonts("peignot"), ["Peignot.ttf"])
+        self.assertEqual(bot.find_fonts("MURMURE"), ["le-murmure.ttf"])
+        self.assertEqual(bot.find_fonts("outward"), ["outward-block.ttf", "outward-borders.ttf"])
+        self.assertEqual(bot.find_fonts("nope"), [])
+
+    def test_font_sheet_is_a_paper_wide_png(self):
+        sheet = PIL.Image.open(io.BytesIO(bot.font_sheet()))
+        self.assertEqual(sheet.format, "PNG")
+        self.assertEqual(sheet.width, bot.PAPER_WIDTH)
+        self.assertGreater(sheet.height, 28 * 50)
 
 
 class JobsTest(unittest.TestCase):

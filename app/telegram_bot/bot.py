@@ -14,17 +14,22 @@ from pathlib import Path
 import qrcode
 import requests
 from openai import OpenAI
+from PIL import Image, ImageDraw, ImageFont
 from qrcode.image.styledpil import StyledPilImage
 from qrcode.image.styles.colormasks import SquareGradiantColorMask
 from qrcode.image.styles.moduledrawers.pil import CircleModuleDrawer
 from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters
+from telegram.ext import Application, CommandHandler, MessageHandler, PicklePersistence, filters
 
 import paper_wallet
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PRINTER_URL = "http://localhost:5000"
+PAPER_WIDTH = 384  # printer dots per line (PrinterWidth in print_server.py)
+FONT_DIR = ROOT / "fonts"
+MESSAGE_FONT = "VG5000-Regular_web.ttf"  # until /font picks another one
+FONT_SAMPLE = "Où êtes-vous ?\nÀ 20°C ça va. 0123"  # accents show the fonts lacking them
 USER_AGENT = "CatPrinter-bot/1.0"  # Nominatim refuses generic library user agents
 
 config = ConfigParser(interpolation=None)
@@ -87,6 +92,35 @@ def play_sound(name):
         )
     except OSError as e:
         logger.warning("Cannot play sound %s: %s", name, e)
+
+
+def find_fonts(name):
+    """Font files whose name contains `name`, case ignored; an exact name wins."""
+    name = name.lower()
+    fonts = sorted((p.name for p in FONT_DIR.glob("*.ttf")), key=str.lower)
+    exact = [f for f in fonts if name in (f.lower(), Path(f).stem.lower())]
+    return exact or [f for f in fonts if name in f.lower()]
+
+
+def font_sheet():
+    """PNG of every font writing FONT_SAMPLE, at the paper width."""
+    label = ImageFont.truetype(str(FONT_DIR / "Lucida_Console_Regular.ttf"), 14)
+    measure = ImageDraw.Draw(Image.new("L", (1, 1)))
+    rows = []
+    for path in sorted(FONT_DIR.glob("*.ttf"), key=lambda p: p.name.lower()):
+        font = ImageFont.truetype(str(path), 24)
+        rows.append((path.stem, font, measure.multiline_textbbox((0, 0), FONT_SAMPLE, font=font)[3] + 34))
+    sheet = Image.new("L", (PAPER_WIDTH, sum(height for *_, height in rows)), 255)
+    draw = ImageDraw.Draw(sheet)
+    y = 0
+    for stem, font, height in rows:
+        draw.line((0, y, PAPER_WIDTH, y), fill=0)
+        draw.text((2, y + 4), stem, font=label, fill=0)
+        draw.multiline_text((2, y + 24), FONT_SAMPLE, font=font, fill=0)
+        y += height
+    png = BytesIO()
+    sheet.save(png, "PNG")
+    return png.getvalue()
 
 
 def command_text(update):
@@ -302,6 +336,8 @@ async def help_command(update, context):
     play_sound("help")
     await update.message.reply_text(
         '📃️ Write me a message.\n\n'
+        '🔤 /fonts - to see the fonts, /font [name] - to pick one.\n\n'
+        '🪧 /banner [text] - to print it as big as possible.\n\n'
         '🖼️ 📷️ Send me a picture.\n\n'
         '💻️ Send me an URL to print web page.\n\n'
         '₿ /btc - to print a Bitcoin paper wallet.\n\n'
@@ -351,9 +387,58 @@ async def meteo(update, context):
 
 async def text(update, context):
     message = update.message.text
+    font = context.chat_data.get("font", MESSAGE_FONT)
     await run_job(
         update, "📃️ I print what you wrote... 😺️", "message",
-        lambda: post_to_printer(text=message, font="VG5000-Regular_web.ttf", size=26, feed=100),
+        lambda: post_to_printer(text=message, font=font, size=26, feed=100),
+    )
+
+
+async def fonts(update, context):
+    sheet = await asyncio.to_thread(font_sheet)
+    # a document keeps every pixel: Telegram shrinks a tall photo until it is unreadable
+    await update.message.reply_document(sheet, filename="fonts.png", caption="/font <name> to pick one")
+
+
+async def font(update, context):
+    args = command_text(update).split(None, 1)
+    current = context.chat_data.get("font", MESSAGE_FONT)
+    if not args:
+        await update.message.reply_text(
+            f"🔤 Current font: {Path(current).stem}\n\n"
+            "/fonts - to see them all.\n"
+            "/font [name] - for your messages and banners.\n"
+            "/font [name] [text] - to print once with it."
+        )
+        return
+    matches = find_fonts(args[0])
+    if len(matches) != 1:
+        names = ", ".join(Path(m).stem for m in matches)
+        await update.message.reply_text(
+            f"Several fonts match \"{args[0]}\": {names}" if matches else f"No font matches \"{args[0]}\": /fonts"
+        )
+        return
+    chosen = matches[0]
+    if len(args) == 1:
+        context.chat_data["font"] = chosen
+        await update.message.reply_text(f"🔤 Font set: {Path(chosen).stem} 😺️")
+        return
+    message = args[1]
+    await run_job(
+        update, "📃️ I print it with this font... 😺️", "message",
+        lambda: post_to_printer(text=message, font=chosen, size=26, feed=100),
+    )
+
+
+async def banner(update, context):
+    message = command_text(update)
+    if not message:
+        await update.message.reply_text("Usage: /banner <text>")
+        return
+    font = context.chat_data.get("font", MESSAGE_FONT)
+    await run_job(
+        update, "🪧 I print it as big as I can... 😺️", "message",
+        lambda: post_to_printer(text=message, font=font, size="fit", feed=100),
     )
 
 
@@ -452,6 +537,9 @@ COMMANDS = {
     "start": start,
     "help": help_command,
     "feed": feed,
+    "fonts": fonts,
+    "font": font,
+    "banner": banner,
     "reboot": reboot,
     "shutdown": shutdown,
     "weather": weather,
@@ -473,7 +561,8 @@ def main():
         raise SystemExit("TELEGRAM_BOT_TOKEN is missing in app/config/config.ini")
     if not ALLOWED_USER_IDS:
         logger.warning("ALLOWED_USER_IDS is empty: every request will be refused")
-    application = Application.builder().token(TOKEN).build()
+    persistence = PicklePersistence(HERE.parent / "config" / "bot_data.pickle")  # keeps each chat's /font
+    application = Application.builder().token(TOKEN).persistence(persistence).build()
     for name, callback in COMMANDS.items():
         application.add_handler(CommandHandler(name, callback, filters=AUTHORIZED))
     application.add_handler(MessageHandler(AUTHORIZED & filters.COMMAND, unknown_command))

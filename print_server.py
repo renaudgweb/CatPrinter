@@ -7,8 +7,8 @@
 # curl -X POST localhost:5000 \
 #   -F image=@/image.jpg \           # optional
 #   --form-string text="hello" \     # optional
-#   -F size=48 \                     # optional (text size, default 20)
-#   -F font=Peignot.ttf \            # optional (a font file of this folder)
+#   -F size=48 \                     # optional (text size, default 20, fit = longest word fills the paper)
+#   -F font=Peignot.ttf \            # optional (a font file of fonts/)
 #   -F feed=100 \                    # optional (negative = retract)
 #   -F energy=12000                  # optional (1-65535, default 17500)
 import asyncio
@@ -27,7 +27,7 @@ import PIL.ImageFont
 from bleak import BleakClient, BleakScanner
 from flask import Flask, abort, jsonify, request
 
-BASE_DIR = Path(__file__).resolve().parent  # fonts live here
+FONT_DIR = Path(__file__).resolve().parent / "fonts"
 DEFAULT_FONT = "Lucida_Console_Regular.ttf"
 
 app = Flask(__name__)
@@ -343,13 +343,32 @@ def trim(im):
     if bbox:
         return im.crop((bbox[0],bbox[1],bbox[2],bbox[3]+10)) # don't cut off the end of the image
 
-def create_text(text, font_name=str(BASE_DIR / DEFAULT_FONT), font_size=12):
+def create_text(text, font_name=str(FONT_DIR / DEFAULT_FONT), font_size=12):
     font = PIL.ImageFont.truetype(font_name, font_size)
     lines = "\n".join(get_wrapped_text(line, font, PrinterWidth) for line in text.splitlines())
     height = PIL.ImageDraw.Draw(PIL.Image.new('RGB', (1, 1))).multiline_textbbox((0, 0), lines, font=font)[3]
     img = PIL.Image.new('RGB', (PrinterWidth, height + 10), color = (255, 255, 255))
     PIL.ImageDraw.Draw(img).text((0,0), lines, fill=(0,0,0), font=font)
     return trim(img)
+
+
+def fit_size(text, font_name, low=8, high=400):
+    """Biggest size at which the longest word fits the paper: a banner, one big word per line if need be."""
+    words = text.split()
+    if not words:
+        return 20
+
+    def widest(size):
+        font = PIL.ImageFont.truetype(font_name, size)
+        return max(font.getlength(word) for word in words)
+
+    # width grows with the size: guess from size 100, then adjust (hinting, kerning)
+    size = max(low, min(high, int(100 * PrinterWidth / max(widest(100), 1))))
+    while size > low and widest(size) > PrinterWidth:
+        size -= 1
+    while size < high and widest(size + 1) <= PrinterWidth:
+        size += 1
+    return size
 
 
 def form_int(name, default, low, high):
@@ -366,8 +385,8 @@ def form_int(name, default, low, high):
 
 
 def resolve_font(name):
-    """Only font files of this folder, whatever the client sends."""
-    path = BASE_DIR / Path(name).name
+    """Only font files of fonts/, whatever the client sends."""
+    path = FONT_DIR / Path(name).name
     if path.suffix.lower() not in (".ttf", ".otf") or not path.is_file():
         abort(400, f"unknown font: {name}")
     return str(path)
@@ -398,7 +417,10 @@ def http_server_upload():
             abort(400, f"invalid image: {e}")
     if 'text' in request.form:
         font = resolve_font(request.form.get("font") or DEFAULT_FONT)
-        size = form_int("size", 20, 1, 1000)
+        if request.form.get("size", "").strip() == "fit":
+            size = fit_size(request.form['text'], font)
+        else:
+            size = form_int("size", 20, 1, 1000)
         jobs.append(drawTestPattern(create_text(request.form['text'], font, size), 0, energy))
     jobs.append(drawTestPattern(None, feed)) # just feed
     for job in jobs:

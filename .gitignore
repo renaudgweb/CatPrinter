@@ -9,3 +9,4 @@ __pycache__/
 # Runtime outputs
 app/web_print/test.png
 app/telegram_bot/file.jpg
+app/config/bot_data.pickle

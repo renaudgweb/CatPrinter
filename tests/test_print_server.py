@@ -61,7 +61,7 @@ class ProtocolTest(unittest.TestCase):
 
 
 class TextTest(unittest.TestCase):
-    font = PIL.ImageFont.truetype(str(ps.BASE_DIR / ps.DEFAULT_FONT), 20)
+    font = PIL.ImageFont.truetype(str(ps.FONT_DIR / ps.DEFAULT_FONT), 20)
 
     def test_short_text_is_unchanged(self):
         self.assertEqual(ps.get_wrapped_text("hello world", self.font, ps.PrinterWidth), "hello world")
@@ -72,8 +72,27 @@ class TextTest(unittest.TestCase):
         self.assertEqual(wrapped.replace("\n", "").replace(" ", ""), text.replace(" ", ""))
         self.assertTrue(all(self.font.getlength(line) <= ps.PrinterWidth for line in wrapped.split("\n")))
 
+    def test_every_font_draws_letters_and_digits(self):
+        def drawn(text, path):
+            image = ps.create_text(text, str(path), 24)  # None when nothing was drawn
+            return image.tobytes() if image else b""
+
+        for path in ps.FONT_DIR.glob("*.ttf"):
+            with self.subTest(font=path.name):
+                # U+FFFF is in no font: it is drawn as the "missing" glyph (a box, or nothing)
+                self.assertNotEqual(drawn("AZ09", path), drawn("\uffff" * 4, path))
+
+    def test_fit_size_fills_the_paper_with_the_longest_word(self):
+        path = str(ps.FONT_DIR / "Peignot.ttf")
+        size = ps.fit_size("Joyeux anniversaire Marie", path)
+        width = lambda s: PIL.ImageFont.truetype(path, s).getlength("anniversaire")  # noqa: E731
+        self.assertLessEqual(width(size), ps.PrinterWidth)
+        self.assertGreater(width(size + 1), ps.PrinterWidth)
+        self.assertEqual(ps.fit_size("i", path), 400)  # capped
+        self.assertEqual(ps.fit_size("   ", path), 20)
+
     def test_long_text_is_not_truncated(self):
-        image = ps.create_text("line\n" * 400, str(ps.BASE_DIR / ps.DEFAULT_FONT), 20)
+        image = ps.create_text("line\n" * 400, str(ps.FONT_DIR / ps.DEFAULT_FONT), 20)
         self.assertGreater(image.height, 5000)
 
 
@@ -92,6 +111,11 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(drain_queue()), 2)
 
+    def test_fit_size_text_is_queued(self):
+        response = self.client.post("/", data={"text": "Miaou", "font": "Peignot.ttf", "size": "fit"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(drain_queue()), 2)
+
     def test_transparent_image_is_queued(self):
         buffer = io.BytesIO()
         PIL.Image.new("RGBA", (500, 50), (0, 0, 0, 0)).save(buffer, "PNG")
@@ -104,6 +128,7 @@ class HttpTest(unittest.TestCase):
             {"feed": "abc"},
             {"energy": "70000"},
             {"text": "x", "size": "0"},
+            {"text": "x", "size": "abc"},
             {"text": "x", "font": "../../etc/passwd"},
             {"text": "x", "font": "missing.ttf"},
             {"image": (io.BytesIO(b"not an image"), "x.png")},
