@@ -115,6 +115,23 @@ in WIF format (importable in Electrum, Bitcoin Core, Sparrow...).
 Run Python tools with the project virtualenv: `.venv/bin/python app/stream_data/std_in.py file.txt`.
 
 
+## Troubleshooting (GT01)
+
+**Long text lines print grey, short ones black**: the more black dots a row has, the more the head voltage drops.
+Neither the energy nor the image threshold helps: slow down the BLE stream instead, `PacketDelay` in
+`print_server.py` (even black seen at 0.06 s per packet with the rbaron/catprinter driver), then
+`sudo systemctl restart catprinter-server`.
+
+**Energy test**: one ticket per value, compare them on paper:
+> `for e in 8192 24576 40960 65535; do curl -X POST --form-string "text=ENERGY $e ████████" -F energy=$e -F size=22 -F feed=50 localhost:5000; done`
+
+**Only a ghost print, even a full black block, whatever the energy** (seen on 2026-09-09):
+- paper: thermal side up (a lighter flame blackens it);
+- battery: USB charging is slow and the head draws on the battery while printing, charge it fully;
+- thermal protection: let it cool down after a dozen prints;
+- dirty head: clean it with a cotton swab and isopropyl alcohol.
+
+
 ## Tests
 
 > `.venv/bin/python -m unittest discover tests -v`

@@ -106,6 +106,9 @@ ImgPrintSpeed = [ 0x19 ]
 BlankSpeed = [ 0x05 ]
 
 PacketLength = 100   # This is the first value I tried; it might be too low
+# Pause after each packet. A slower stream gave the GT01 an even black on long text lines
+# (0.06 s per packet with rbaron/catprinter): raise it if long lines print grey.
+PacketDelay = 0.002
 StatusInterval = 5   # seconds between two printer status requests
 
 PrinterName = "GT01"
@@ -183,7 +186,7 @@ async def send_jobs(client):
                 # Note: doing it this way does not appear to actually work.
                 await asyncio.sleep(0.01)
             await client.write_gatt_char(PrinterCharacteristic, bytes(data[i:i + PacketLength]), response=False)
-            await asyncio.sleep(0.002)
+            await asyncio.sleep(PacketDelay)
 
 
 async def connect_and_send():
