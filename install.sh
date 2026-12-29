@@ -174,13 +174,28 @@ default_install() {
 start_install() {
     echo "Start Install..."
 
-    start_line="@reboot cd $current_path && ./start_catprinterbot.sh"
-    if grep -qxF "$start_line" < <(crontab -l 2>/dev/null); then
-        echo "Cron with sudo is already installed ✔️"
-    else
-        { crontab -l 2>/dev/null || true; echo "$start_line"; } | crontab -
-        echo "Cron with sudo is installed successfully ✔️"
-    fi
+    # Ancienne ligne du cron root, remplacée par systemd
+    { crontab -l 2>/dev/null || true; } \
+        | { grep -v -e 'start_catprinterbot.sh' || true; } \
+        | crontab -
+
+    # Réessaie quelques secondes si la carte son n'est pas encore prête, puis abandonne
+    cat > /etc/systemd/system/catprinter-sound.service << EOF
+[Unit]
+Description=Cat printer startup sound
+
+[Service]
+User=$run_user
+ExecStart=/usr/bin/aplay -D plughw:Headphones -q "$current_path/Sound/start.wav"
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now catprinter-sound
+    echo "Startup sound is installed successfully ✔️ (you should hear it now)"
 
     while true
     do

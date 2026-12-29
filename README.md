@@ -22,7 +22,8 @@ Raspberry Pi OS / Debian (Bookworm or newer, Python ≥ 3.11) with Bluetooth.
 - **[D]efault**: system packages, Python virtualenv (`.venv`), configuration (`app/config/config.ini`)
   and 3 systemd services started at boot: `catprinter-server`, `catprinter-bot`, `catprinter-monitor`.
 - **[W]eb**: Apache + PHP page showing the services logs (`http://<pi-address>/catlog/`).
-- **[S]tart**: my personal use case (root cron running `start_catprinterbot.sh`).
+- **[S]tart** (optional): plays `Sound/start.wav` on the headphone jack at boot (`catprinter-sound` service).
+  Turn it off with `sudo systemctl disable catprinter-sound`.
 
 `wkhtmltopdf` (web pages printing) and `weather-util` (`/weather`) are optional. Debian 13 no longer ships
 `wkhtmltopdf`: `install.sh` then installs its last upstream package (arm64 / amd64, checksum verified).
@@ -60,6 +61,7 @@ cp ~/config.ini.bak app/config/config.ini
 Then add the new settings of `config.example.ini` to `config.ini` (`ALLOWED_USER_IDS`, `ALERT_CHAT_IDS`,
 OpenAI models) and run `sudo ./install.sh` → **[D]efault** → keep the config:
 the old cron lines are replaced by the systemd services.
+If you had the startup sound, also run **[S]tart** again: `start_catprinterbot.sh` no longer exists.
 Alerts no longer use Nextcloud Talk: `config.php` and any `[Nextcloud_Talk_api]` section can be deleted.
 
 
